@@ -98,7 +98,7 @@ def promote_community_forms(conn=None) -> int:
             })
 
     if new_jobs:
-        promoted = store_jobs_deduped(new_jobs, conn=conn)
+        promoted = store_jobs_deduped(conn, new_jobs, site="Startup Form", strategy="google_form")
     return promoted
 
 
@@ -128,7 +128,7 @@ def run_forms_discovery() -> dict[str, int]:
                 "discovered_at": datetime.now(timezone.utc).isoformat(),
             })
 
-    xray_new = store_jobs_deduped(xray_jobs, conn=conn) if xray_jobs else 0
+    xray_new = store_jobs_deduped(conn, xray_jobs, site="Google X-Ray Form", strategy="google_form") if xray_jobs else 0
     promoted_new = promote_community_forms(conn=conn)
     log.info("Forms discovery: %d X-Ray new, %d community promoted.", xray_new, promoted_new)
     return {"xray_new": xray_new, "community_promoted": promoted_new}
