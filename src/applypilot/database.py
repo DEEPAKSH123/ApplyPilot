@@ -282,6 +282,8 @@ _ALL_COLUMNS: dict[str, str] = {
     "num_applicants": "INTEGER",
     "ignore_reason": "TEXT",
     "required_skills": "TEXT",
+    "matched_profile": "TEXT",
+    "channel_bucket": "TEXT",
 }
 
 

@@ -63,10 +63,15 @@ def generate_linkedin_searches(company: str, role_title: str) -> dict[str, str]:
     query_str = f'"{comp_clean}" backend engineer AND ("hiring" OR "requirement")'
     hiring_posts_url = f"https://www.linkedin.com/search/results/content/?keywords={urllib.parse.quote(query_str)}&sortBy=%22date_posted%22"
 
+    # 7. Ex-Meesho Engineers at target company
+    ex_meesho_kw = f'"{comp_clean}" Meesho'
+    ex_meesho_url = f"https://www.linkedin.com/search/results/people/?keywords={urllib.parse.quote(ex_meesho_kw)}"
+
     return {
         "first_degree_url": first_deg_url,
         "second_degree_url": second_deg_url,
         "alumni_search_url": alumni_url,
+        "ex_meesho_search_url": ex_meesho_url,
         "recruiter_search_url": recruiter_url,
         "lead_search_url": lead_url,
         "hiring_posts_url": hiring_posts_url,

@@ -101,6 +101,16 @@ def execute_polling_cycle(headless: bool = True) -> dict[str, Any]:
         log.warning("KaDegree sync error: %s", e)
         results["errors"].append(f"KaDegree: {e}")
 
+    # 4b. Startup Forms Discovery (Google X-Ray + Community Form Promotion)
+    try:
+        log.info("[4b/5] Discovering startup forms (X-Ray + community)...")
+        from applypilot.discovery.forms_poller import run_forms_discovery
+        forms_res = run_forms_discovery()
+        results["startup_forms_new"] = forms_res.get("xray_new", 0) + forms_res.get("community_promoted", 0)
+    except Exception as e:
+        log.warning("Forms discovery error: %s", e)
+        results["errors"].append(f"Forms: {e}")
+
     # 5. Live LinkedIn Tech Crawl (JobSpy Backend Roles)
     try:
         log.info("[5/6] Crawling fresh LinkedIn postings for Bangalore backend roles...")

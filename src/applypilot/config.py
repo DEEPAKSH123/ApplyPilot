@@ -117,14 +117,49 @@ def ensure_dirs():
         d.mkdir(parents=True, exist_ok=True)
 
 
-def load_profile() -> dict:
-    """Load user profile from ~/.applypilot/profile.json."""
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Recursively merge override dict into base dict."""
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def load_profile(track_id: str | None = None) -> dict:
+    """Load user profile from ~/.applypilot/profile.json, optionally merged with a track override."""
     import json
     if not PROFILE_PATH.exists():
         raise FileNotFoundError(
             f"Profile not found at {PROFILE_PATH}. Run `applypilot init` first."
         )
-    return json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+    base = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+    if track_id:
+        override_path = APP_DIR / "profiles" / f"{track_id}.json"
+        if override_path.exists():
+            override = json.loads(override_path.read_text(encoding="utf-8"))
+            return _deep_merge(base, override)
+    return base
+
+
+def get_resume_paths(track_id: str | None = None) -> tuple[Path, Path]:
+    """Return (tex_path, pdf_path) for the given track, falling back to default resume."""
+    default_tex = APP_DIR / "resume.tex"
+    default_pdf = RESUME_PDF_PATH
+    if not track_id:
+        return default_tex, default_pdf
+    profile = load_profile(track_id)
+    tex_raw = profile.get("resume_tex_path")
+    pdf_raw = profile.get("resume_pdf_path")
+    tex_path = Path(tex_raw) if tex_raw else default_tex
+    pdf_path = Path(pdf_raw) if pdf_raw else default_pdf
+    if not tex_path.exists():
+        tex_path = default_tex
+    if not pdf_path.exists():
+        pdf_path = default_pdf
+    return tex_path, pdf_path
 
 
 def load_search_config() -> dict:

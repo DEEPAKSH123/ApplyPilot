@@ -846,8 +846,8 @@ async function checkCompanyConnectionsForDrawer() {
     const conns = (data && Array.isArray(data.connections)) ? data.connections : [];
     window._lastScannedConnections = conns;
 
-    const existing1st = conns.filter(c => c.is_existing || c.degree === '1st');
-    const newProfiles = conns.filter(c => !c.is_existing && c.degree !== '1st');
+    const existing1st = conns.filter(c => c.degree === '1st' || c.status === 'accepted');
+    const newProfiles = conns.filter(c => c.degree !== '1st' && c.status !== 'accepted');
 
     if (conns.length === 0) {
       const authNotice = data.auth_warning ? `<div style="color: #f59e0b; font-size: 11px; margin-top: 6px;">⚠️ ${escapeHtml(data.auth_warning)}. Run <code>applypilot linkedin-login</code> to refresh session.</div>` : '';
@@ -932,9 +932,15 @@ async function checkCompanyConnectionsForDrawer() {
                         </div>
                       </div>
                       <div style="display: flex; gap: 4px; flex-shrink: 0;">
-                        <button class="btn-micro-action primary" id="btn-connect-idx-${idx}" onclick="sendVerifiedConnectionByIndex(${idx})" title="Send Connection & Track">
-                          <i data-lucide="user-plus" class="micro-icon"></i> Connect &amp; Track
-                        </button>
+                        ${p.invitation_pending || p.status === 'requested' ? `
+                          <button class="btn-micro-action" style="background: rgba(16, 185, 129, 0.15); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.4); cursor: default;" title="Connection request already sent and tracked in CRM" disabled>
+                            <i data-lucide="check" class="micro-icon"></i> Sent &amp; Tracked
+                          </button>
+                        ` : `
+                          <button class="btn-micro-action primary" id="btn-connect-idx-${idx}" onclick="sendVerifiedConnectionByIndex(${idx})" title="Send Connection & Track">
+                            <i data-lucide="user-plus" class="micro-icon"></i> Connect &amp; Track
+                          </button>
+                        `}
                       </div>
                     </div>
                     <!-- Visible Note Preview -->

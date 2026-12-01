@@ -194,6 +194,45 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self.wfile.write(json.dumps(stats).encode("utf-8"))
             return
 
+        elif path == "/api/todays-15":
+            conn = get_connection()
+            referrals = [
+                dict(r) for r in conn.execute(
+                    "SELECT rowid, url, title, site, location, fit_score, matched_profile, application_url "
+                    "FROM jobs WHERE (channel_bucket = 'referral' OR strategy IN ('linkedin_post', 'whatsapp', 'telegram', 'kadegree')) "
+                    "AND (apply_status IS NULL OR apply_status = '') "
+                    "ORDER BY COALESCE(fit_score, 0) DESC, discovered_at DESC LIMIT 5"
+                ).fetchall()
+            ]
+            startup_forms = [
+                dict(r) for r in conn.execute(
+                    "SELECT rowid, url, title, site, location, fit_score, matched_profile, application_url "
+                    "FROM jobs WHERE (channel_bucket = 'startup_form' OR strategy = 'google_form') "
+                    "AND (apply_status IS NULL OR apply_status = '') "
+                    "ORDER BY discovered_at DESC LIMIT 4"
+                ).fetchall()
+            ]
+            portals = [
+                dict(r) for r in conn.execute(
+                    "SELECT rowid, url, title, site, location, fit_score, matched_profile, application_url "
+                    "FROM jobs WHERE (channel_bucket = 'portal' OR channel_bucket IS NULL) "
+                    "AND strategy NOT IN ('google_form', 'linkedin_post', 'whatsapp', 'telegram', 'kadegree') "
+                    "AND (apply_status IS NULL OR apply_status = '') "
+                    "ORDER BY COALESCE(fit_score, 0) DESC, discovered_at DESC LIMIT 6"
+                ).fetchall()
+            ]
+            payload = {
+                "targets": {"referrals": 5, "startup_forms": 4, "portals": 6},
+                "referrals": referrals,
+                "startup_forms": startup_forms,
+                "portals": portals,
+            }
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+            return
+
         elif path == "/api/followups/due":
             try:
                 from applypilot.networking.followup_engine import ReferralFollowUpEngine
@@ -600,15 +639,19 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 p_url = ec.get("profile_url") or ""
                 p_key = p_url.lower().rstrip("/") if p_url else ec.get("person_name", "").lower()
                 seen_profiles.add(p_key)
+                rec_status = (ec.get("status") or "").lower()
+                deg = ec.get("degree") or ("1st" if rec_status == "accepted" else "2nd")
+                is_1st = (deg == "1st" or rec_status == "accepted")
                 combined.append({
                     "name": ec.get("person_name") or "Connection",
                     "company": ec.get("company") or comp_param,
                     "profile_url": p_url,
                     "headline": ec.get("headline") or "Engineer",
-                    "degree": ec.get("degree") or "1st",
+                    "degree": deg,
                     "is_alumni": bool(ec.get("is_alumni")),
-                    "status": ec.get("status") or "connected",
-                    "is_existing": True
+                    "status": rec_status or ("connected" if is_1st else "requested"),
+                    "is_existing": is_1st,
+                    "invitation_pending": (rec_status == "requested" and not is_1st)
                 })
 
             for lr in live_results:

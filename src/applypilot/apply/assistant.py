@@ -1344,3 +1344,66 @@ def mark_job_referral_asked(identifier: str | int, contact_name: str = "", platf
         log.warning("Could not insert referral audit log: %s", e)
     conn.commit()
     return {"status": "ok", "rowid": rowid}
+
+
+def prefill_startup_form(
+    form_url: str,
+    matched_profile: str | None = None,
+    headless: bool = False,
+) -> dict[str, Any]:
+    """Open a Google Form / Tally / Airtable link in Review Mode, pre-fill standard fields, and pause before Submit."""
+    from playwright.sync_api import sync_playwright
+    from applypilot.apply.chrome import acquire_browser_lock, launch_isolated_playwright_context
+
+    profile = load_profile(matched_profile)
+    personal = profile.get("personal", {})
+    exp = profile.get("experience", {})
+    _, pdf_path = config.get_resume_paths(matched_profile)
+
+    field_map = {
+        "name": personal.get("full_name", "Deepak S H"),
+        "email": personal.get("email", ""),
+        "phone": personal.get("phone", ""),
+        "mobile": personal.get("phone", ""),
+        "linkedin": personal.get("linkedin_url", ""),
+        "github": personal.get("github_url", ""),
+        "company": exp.get("current_company", "Meesho"),
+        "experience": exp.get("years_of_experience_total", "1.3"),
+        "yoe": exp.get("years_of_experience_total", "1.3"),
+        "notice": "30 days",
+    }
+
+    filled_count = 0
+    with acquire_browser_lock():
+        with sync_playwright() as p:
+            context = launch_isolated_playwright_context(p, headless=headless)
+            page = context.new_page()
+            page.goto(form_url, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(1500)
+
+            inputs = page.locator("input[type='text'], input[type='email'], input[type='tel'], input[type='url'], textarea")
+            count = inputs.count()
+            for idx in range(count):
+                el = inputs.nth(idx)
+                try:
+                    label_text = (
+                        el.get_attribute("aria-label")
+                        or el.get_attribute("placeholder")
+                        or el.get_attribute("name")
+                        or ""
+                    ).lower()
+                    for key, val in field_map.items():
+                        if val and key in label_text:
+                            el.fill(str(val))
+                            filled_count += 1
+                            break
+                except Exception:
+                    continue
+
+    return {
+        "status": "paused_for_review",
+        "form_url": form_url,
+        "matched_profile": matched_profile or "default",
+        "resume_pdf": str(pdf_path),
+        "filled_fields": filled_count,
+    }

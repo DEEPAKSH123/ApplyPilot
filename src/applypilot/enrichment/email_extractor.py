@@ -16,7 +16,8 @@ IGNORED_DOMAINS = {
     "git-scm.com", "google.com"  # e.g. fonts.google.com
 }
 IGNORED_PREFIXES = {
-    "noreply", "no-reply", "donotreply", "support", "help", "info", "admin", "privacy", "legal"
+    "noreply", "no-reply", "donotreply", "support", "help", "info", "admin",
+    "privacy", "legal", "accessibility", "accommodations", "mailer-daemon",
 }
 
 
