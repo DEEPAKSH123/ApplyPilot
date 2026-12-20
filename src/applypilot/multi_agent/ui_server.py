@@ -1,13 +1,13 @@
-"""Simple Local UI for ApplyPilot's Automated Background Pipeline (http://127.0.0.1:8501).
+"""Single-screen UI for ApplyPilot (http://127.0.0.1:8501).
 
-Zero Google Sheets / OAuth / Drive dependencies. Matches the YouTube setup:
-- Windows Task Scheduler runs `auto_pipeline.py` automatically (07:30, 13:30, 19:30 IST).
-- This tiny UI just displays the finished results:
-  Role + Job Link | Fit /10 & Reason | Tailored PDF | Apply Status | Referral & Message.
+Everything lives on ONE scrolling page — zero tab clicking required:
+  1. Compact Paste-Any-Link checker (`Check Fit & Tailor`) + KPI counters
+  2. Jobs To Apply (Link | Fit /10 & Reason | Open PDF | Apply | Referral & Msg)
+  3. Applied Tracker (visible right on the same screen so applying shows immediately)
+  4. Accepted LinkedIn Connections (last 24d) — editable personalized DMs + status
+  5. YC India Hiring Startups — newest batches first + WAAS + 4-line founder emails
 
-Browser safety invariants:
-- Native HTML `<a href="..." target="_blank" rel="noopener noreferrer">` only (never `window.open`).
-- Clipboard copy via `navigator.clipboard.writeText(...)`.
+Zero Google Sheets / OAuth / Drive dependencies. Matches `D:\\Youtube agents` reliability.
 """
 
 from __future__ import annotations
@@ -45,7 +45,11 @@ from applypilot.multi_agent.auto_pipeline import (
 )
 from applypilot.multi_agent.contracts import load_json_safe
 from applypilot.multi_agent.link_checker import check_job_link
-from applypilot.multi_agent.yc_scanner import list_yc_companies, run_yc_india_scan, update_yc_outreach
+from applypilot.multi_agent.yc_scanner import (
+    list_yc_companies,
+    run_yc_india_scan,
+    update_yc_outreach,
+)
 
 load_env()
 
@@ -106,7 +110,7 @@ def _launch_pipeline_bg() -> tuple[bool, str]:
                 _IS_RUNNING = False
 
     threading.Thread(target=_runner, daemon=True, name="auto-pipeline-bg").start()
-    return True, "Started background pipeline (Prune → Scan → Filter → Fetch JD → Rate → Tailor)."
+    return True, "Started background run (Prune → Scan → Filter → Fetch JD → Rate → Tailor)."
 
 
 def _launch_single_tailor_bg(rowid: int) -> tuple[bool, str]:
@@ -170,28 +174,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>ApplyPilot — Auto Jobs</title>
+<title>ApplyPilot — Today's Queue</title>
 <style>
   :root {
     --bg:#0d1117; --card:#161b22; --card2:#11161e; --border:#30363d;
     --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff;
-    --green:#3fb950; --amber:#e3b341; --red:#f85149;
+    --green:#3fb950; --amber:#e3b341; --red:#f85149; --violet:#bc8cff;
   }
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.4; }
-  header { padding:13px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--card2); gap:12px; flex-wrap:wrap; position:sticky; top:0; z-index:10; }
+  header { padding:12px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--card2); gap:12px; flex-wrap:wrap; position:sticky; top:0; z-index:20; }
   h1 { margin:0; font-size:17px; }
+  h2 { margin:0; font-size:15px; display:flex; align-items:center; gap:8px; }
   .sub { color:var(--muted); font-size:12px; }
-  main { max-width:1280px; margin:0 auto; padding:18px; display:grid; gap:14px; }
+  main { max-width:1320px; margin:0 auto; padding:16px 18px 36px; display:grid; gap:14px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
-  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; }
-  .kpi { background:var(--card); border:1px solid var(--border); border-radius:9px; padding:10px 13px; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:10px; }
+  .kpi { background:var(--card); border:1px solid var(--border); border-radius:9px; padding:10px 13px; text-decoration:none; color:inherit; display:block; }
+  .kpi:hover { border-color:var(--accent); }
   .kpi .n { font-size:21px; font-weight:700; }
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
   .btn { border:1px solid var(--border); background:#21262d; color:var(--text); padding:6px 12px; border-radius:7px; cursor:pointer; font-size:12px; font-weight:600; text-decoration:none; display:inline-flex; align-items:center; gap:5px; }
   .btn:hover { border-color:var(--accent); }
   .btn.primary { background:#1f6feb; border-color:#388bfd; }
   .btn.small { padding:4px 8px; font-size:11.5px; }
+  .btn.done { background:rgba(46,160,67,.18); border-color:rgba(63,185,80,.45); color:#56d364; }
   .btn:disabled { opacity:.6; cursor:not-allowed; }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; }
   .b-ok,.b-good { background:rgba(46,160,67,.2); color:var(--green); }
@@ -200,29 +207,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .b-idle { background:#21262d; color:var(--muted); }
   .chip { display:inline-block; padding:1px 6px; border-radius:5px; font-size:10.5px; background:#21262d; border:1px solid var(--border); color:#c9d1d9; margin:2px 3px 0 0; }
   .chip.miss { border-color:rgba(248,81,73,.4); color:#ff7b72; }
-  input[type=text], select { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 8px; font-size:12px; }
-  input.contact { width:135px; margin-top:4px; padding:3px 6px; font-size:11px; }
+  input[type=text], select, textarea { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 8px; font-size:12px; }
+  input.contact { width:145px; margin-top:4px; padding:3px 6px; font-size:11px; }
   .table-wrap { overflow-x:auto; }
   table { width:100%; border-collapse:collapse; font-size:12.5px; }
-  th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
   th { color:var(--muted); font-size:11px; text-transform:uppercase; font-weight:600; }
   a { color:var(--accent); text-decoration:none; }
   a:hover { text-decoration:underline; }
   pre { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:10px; font-size:11.5px; max-height:240px; overflow:auto; white-space:pre-wrap; margin:10px 0 0; }
+  .applied-strip { border-color:rgba(63,185,80,.35); background:rgba(46,160,67,.05); }
   .toast { position:fixed; bottom:18px; right:18px; background:#238636; color:#fff; padding:9px 14px; border-radius:8px; font-size:12.5px; font-weight:600; display:none; z-index:99; }
 </style>
 </head>
 <body>
 <header>
   <div>
-    <h1>ApplyPilot — Automated Job Feed</h1>
+    <h1>ApplyPilot — Today's Queue (Everything in One Page)</h1>
     <div class="sub" id="statusLine">Loading...</div>
   </div>
   <div class="row">
-    <button class="btn small primary" id="tabJobs" onclick="switchTab('jobs')">Jobs</button>
-    <button class="btn small" id="tabAccepted" onclick="switchTab('accepted')">Accepted (24d)</button>
-    <button class="btn small" id="tabYc" onclick="switchTab('yc')">YC India</button>
-    <label class="sub">Auto-tailor &ge;</label>
+    <label class="sub">Tailor &ge;</label>
     <select id="selThreshold" onchange="saveThreshold()">
       <option value="7">7 / 10</option>
       <option value="8">8 / 10</option>
@@ -232,71 +237,91 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button class="btn" onclick="refresh()">Refresh</button>
   </div>
 </header>
+
 <main>
+  <!-- Summary KPIs (anchor jumps on same page — zero tab switching!) -->
   <section class="kpis" id="kpiRow"></section>
   <section class="card" id="statusCard" style="display:none;"></section>
 
-  <section class="card" id="jobsSection">
-    <div style="background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
-      <div class="row" style="gap:8px;">
-        <input type="text" id="pasteUrl" placeholder="Paste any job link (Greenhouse, Lever, Ashby, LinkedIn, career site)..." style="flex:1;min-width:260px;" />
-        <button class="btn small" onclick="const e=document.getElementById('pasteJdWrap'); e.style.display=e.style.display==='none'?'block':'none';">+ Paste JD</button>
-        <button class="btn primary small" id="btnCheckLink" onclick="checkLinkNow()">Check Fit &amp; Tailor</button>
-      </div>
-      <div id="pasteJdWrap" style="display:none;margin-top:8px;">
-        <textarea id="pasteJd" placeholder="Optional: paste JD text if the website blocks automated reading..." style="width:100%;min-height:68px;background:#161b22;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px;"></textarea>
-      </div>
-      <div id="checkLinkResult" style="display:none;margin-top:10px;"></div>
+  <!-- Paste-Any-Job-Link Bar -->
+  <section class="card" style="padding:11px 14px;">
+    <div class="row" style="gap:8px;">
+      <input type="text" id="pasteUrl" placeholder="Found a job elsewhere? Paste link here (Greenhouse, Lever, Ashby, LinkedIn, career page)..." style="flex:1;min-width:260px;" />
+      <button class="btn small" onclick="const e=document.getElementById('pasteJdWrap'); e.style.display=e.style.display==='none'?'block':'none';">+ Paste JD</button>
+      <button class="btn primary small" id="btnCheckLink" onclick="checkLinkNow()">Check Fit &amp; Tailor</button>
     </div>
+    <div id="pasteJdWrap" style="display:none;margin-top:8px;">
+      <textarea id="pasteJd" placeholder="Optional: paste JD text if the website blocks automatic reading..." style="width:100%;min-height:68px;"></textarea>
+    </div>
+    <div id="checkLinkResult" style="display:none;margin-top:10px;"></div>
+  </section>
+
+  <!-- 1. JOBS TO APPLY TODAY -->
+  <section class="card" id="secJobs">
     <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-      <div class="row" id="filterPills">
-        <button class="btn small primary" data-view="all" onclick="setView('all')">All Recent</button>
-        <button class="btn small" data-view="good_fit" onclick="setView('good_fit')">Good Fit</button>
-        <button class="btn small" data-view="pdf_ready" onclick="setView('pdf_ready')">PDF Ready</button>
-        <button class="btn small" data-view="hide_bad" onclick="setView('hide_bad')">Hide Not-a-Fit</button>
-        <button class="btn small" data-view="applied" onclick="setView('applied')">Applied</button>
+      <h2>1. Jobs To Apply Today <span class="sub" id="jobsSub"></span></h2>
+      <div class="row">
+        <div class="row" id="filterPills">
+          <button class="btn small primary" data-view="all" onclick="setView('all')">All Unapplied</button>
+          <button class="btn small" data-view="good_fit" onclick="setView('good_fit')">Good Fit</button>
+          <button class="btn small" data-view="pdf_ready" onclick="setView('pdf_ready')">PDF Ready</button>
+          <button class="btn small" data-view="hide_bad" onclick="setView('hide_bad')">Hide Not-a-Fit</button>
+        </div>
+        <input type="text" id="filterQuery" placeholder="Search role, company..." oninput="debouncedLoad()" style="min-width:190px;" />
       </div>
-      <input type="text" id="filterQuery" placeholder="Search role, company, city..." oninput="debouncedLoad()" style="min-width:220px;" />
     </div>
     <div class="table-wrap" id="jobsWrap"></div>
   </section>
 
-  <section class="card" id="acceptedSection" style="display:none;">
+  <!-- 2. APPLIED TRACKER (ALWAYS VISIBLE ON SAME SCREEN!) -->
+  <section class="card applied-strip" id="secApplied">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <h2>2. Applied &amp; Tracked <span class="sub" id="appliedSub"></span></h2>
+      <button class="btn small" id="btnToggleApplied" onclick="SHOW_ALL_APPLIED=!SHOW_ALL_APPLIED; renderApplied()">Show all</button>
+    </div>
+    <div class="table-wrap" id="appliedWrap"></div>
+  </section>
+
+  <!-- 3. LINKEDIN ACCEPTED CONNECTIONS (LAST 24 DAYS) -->
+  <section class="card" id="secAccepted">
     <div class="row" style="justify-content:space-between;margin-bottom:10px;">
       <div>
-        <strong>LinkedIn Connections Accepted (Last 24 Days)</strong>
-        <div class="sub" id="accStatusLine">Sync to check who accepted, see their company &amp; open roles, and copy a personalized message.</div>
+        <h2>3. LinkedIn Accepted (Last 24 Days)</h2>
+        <div class="sub" id="accStatusLine">Loading...</div>
       </div>
       <div class="row">
         <select id="accFilter" onchange="loadAccepted()">
-          <option value="">All (24d)</option>
           <option value="pending">Pending DM</option>
           <option value="sent">DM Sent</option>
           <option value="replied">Replied</option>
           <option value="referred">Referred</option>
+          <option value="">All (24d)</option>
         </select>
+        <button class="btn small" id="btnToggleAcc" onclick="SHOW_ALL_ACC=!SHOW_ALL_ACC; renderAccepted()">Show all</button>
         <button class="btn primary small" id="btnSyncAcc" onclick="syncAcceptedNow()">Sync Last 24d</button>
       </div>
     </div>
     <div class="table-wrap" id="acceptedWrap"></div>
   </section>
 
-  <section class="card" id="ycSection" style="display:none;">
+  <!-- 4. YC INDIA STARTUPS (DIRECT TO FOUNDER) -->
+  <section class="card" id="secYc">
     <div class="row" style="justify-content:space-between;margin-bottom:10px;">
       <div>
-        <strong>Y Combinator Startups Hiring in India (<code>yc-oss/api</code>)</strong>
-        <div class="sub" id="ycStatusLine">Sorted by newest batch first • Work at a Startup links + ready 4-line founder emails.</div>
+        <h2>4. YC India Startups Hiring (Direct to Founder)</h2>
+        <div class="sub" id="ycStatusLine">Loading...</div>
       </div>
       <div class="row">
-        <input type="text" id="ycQuery" placeholder="Filter company, batch, domain..." oninput="clearTimeout(window._ycd); window._ycd=setTimeout(loadYc, 200)" style="min-width:190px;" />
+        <input type="text" id="ycQuery" placeholder="Filter company, batch..." oninput="clearTimeout(window._ycd); window._ycd=setTimeout(loadYc, 200)" style="min-width:170px;" />
         <select id="ycFilter" onchange="loadYc()">
-          <option value="">All YC India</option>
           <option value="not_contacted">Not Contacted</option>
           <option value="emailed">Emailed</option>
           <option value="dm_sent">DM Sent</option>
           <option value="replied">Replied</option>
           <option value="interview">Interview</option>
+          <option value="">All YC India</option>
         </select>
+        <button class="btn small" id="btnToggleYc" onclick="SHOW_ALL_YC=!SHOW_ALL_YC; renderYc()">Show all</button>
         <button class="btn primary small" id="btnSyncYc" onclick="syncYcNow()">Sync YC India</button>
       </div>
     </div>
@@ -304,14 +329,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </section>
 </main>
 <div class="toast" id="toast"></div>
+
 <script>
 let STATE = null;
 let JOBS = null;
+let APPLIED = null;
 let ACCEPTED = null;
 let YC = null;
-let TAB = 'jobs';
 let VIEW = 'all';
 let SHOW_LOG = false;
+let SHOW_ALL_APPLIED = false;
+let SHOW_ALL_ACC = false;
+let SHOW_ALL_YC = false;
 let _deb = null;
 
 function esc(s) {
@@ -334,10 +363,19 @@ function shortDate(iso) {
   if (isNaN(d.getTime())) return String(iso).slice(0, 10);
   return d.toLocaleString('en-IN', { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit' });
 }
-async function copyMsg(encoded) {
+async function copyMsg(encoded, label='Message') {
   try {
     await navigator.clipboard.writeText(decodeURIComponent(encoded));
-    toast('Referral message copied');
+    toast(`${label} copied`);
+  } catch (e) {
+    toast('Clipboard blocked', true);
+  }
+}
+async function copyFromEl(elId) {
+  try {
+    const val = document.getElementById(elId)?.value || '';
+    await navigator.clipboard.writeText(val);
+    toast('Message copied');
   } catch (e) {
     toast('Clipboard blocked', true);
   }
@@ -353,15 +391,14 @@ function debouncedLoad() {
 }
 function setView(v) {
   VIEW = v;
-  document.querySelectorAll('#filterPills button').forEach(b => {
-    b.classList.toggle('primary', b.dataset.view === v);
-  });
+  document.querySelectorAll('#filterPills button').forEach(b => b.classList.toggle('primary', b.dataset.view === v));
   loadJobs();
 }
 function toggleLog() {
   SHOW_LOG = !SHOW_LOG;
   renderStatus();
 }
+
 async function saveThreshold() {
   const val = Number(document.getElementById('selThreshold').value || 7);
   const res = await api('/api/config', {
@@ -416,21 +453,23 @@ async function checkLinkNow() {
           ${d.has_pdf ? `<a class="btn small primary" href="${esc(d.resume_url)}" target="_blank" rel="noopener noreferrer">Open PDF</a>` : ''}
           <a class="btn small" href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">Open Job</a>
           <a class="btn small" href="${esc(d.linkedin_people_url)}" target="_blank" rel="noopener noreferrer">People</a>
-          <button class="btn small" onclick="copyMsg('${encAttr(d.referral_message)}')">Copy Msg</button>
+          <button class="btn small" onclick="copyMsg('${encAttr(d.referral_message)}', 'Referral DM')">Copy Msg</button>
+          <button class="btn small done" onclick="setApply(${d.rowid}, 'applied')">Mark Applied</button>
         </div>
       </div>`;
-    await loadJobs();
+    await Promise.all([loadJobs(), loadApplied()]);
   } finally {
     btn.disabled = false; btn.textContent = 'Check Fit & Tailor';
   }
 }
+
 async function setApply(rowid, status) {
   const res = await api(`/api/jobs/${rowid}/apply`, {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({ status })
   });
-  toast(res.ok ? `Marked ${status.replace('_',' ')}` : 'Update failed', !res.ok);
-  await loadJobs();
+  toast(res.ok ? (status === 'applied' ? 'Moved to Applied & Tracked below!' : `Marked ${status.replace('_',' ')}`) : 'Update failed', !res.ok);
+  await Promise.all([loadJobs(), loadApplied()]);
 }
 async function setRef(rowid, refStatus, contactElId) {
   const contact = document.getElementById(contactElId)?.value ?? '';
@@ -439,124 +478,12 @@ async function setRef(rowid, refStatus, contactElId) {
     body: JSON.stringify({ referral_status: refStatus, referral_contact: contact })
   });
   toast(res.ok ? 'Referral saved' : 'Save failed', !res.ok);
-  if (res.ok) await loadJobs();
+  if (res.ok) await Promise.all([loadJobs(), loadApplied()]);
 }
 async function tailorOne(rowid) {
   const res = await api(`/api/jobs/${rowid}/tailor`, { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
   toast(res.data.message || 'Tailoring...', !res.ok);
   setTimeout(loadJobs, 6000);
-}
-async function loadStatus() {
-  const res = await api('/api/status');
-  if (res.ok) { STATE = res.data; renderStatus(); }
-}
-async function loadJobs() {
-  const q = document.getElementById('filterQuery')?.value || '';
-  const params = new URLSearchParams({ view: VIEW, query: q, limit: '100' });
-  const res = await api('/api/jobs?' + params.toString());
-  if (res.ok) { JOBS = res.data; renderJobs(); }
-}
-function switchTab(tab) {
-  TAB = tab;
-  document.getElementById('tabJobs').classList.toggle('primary', tab === 'jobs');
-  document.getElementById('tabAccepted').classList.toggle('primary', tab === 'accepted');
-  document.getElementById('tabYc').classList.toggle('primary', tab === 'yc');
-  document.getElementById('jobsSection').style.display = tab === 'jobs' ? 'block' : 'none';
-  document.getElementById('acceptedSection').style.display = tab === 'accepted' ? 'block' : 'none';
-  document.getElementById('ycSection').style.display = tab === 'yc' ? 'block' : 'none';
-  if (tab === 'accepted') loadAccepted();
-  if (tab === 'yc') loadYc();
-}
-async function loadYc() {
-  const q = document.getElementById('ycQuery')?.value || '';
-  const st = document.getElementById('ycFilter')?.value || '';
-  const res = await api('/api/yc?query=' + encodeURIComponent(q) + '&status=' + encodeURIComponent(st));
-  if (res.ok) { YC = res.data; renderYc(); }
-}
-async function syncYcNow() {
-  const res = await api('/api/yc/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
-  toast(res.data.message || 'Scanning YC...', !res.ok);
-  await loadYc();
-}
-async function saveYc(slug, statusVal, noteId) {
-  const notes = noteId ? (document.getElementById(noteId)?.value ?? null) : null;
-  const res = await api('/api/yc/update', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ slug, outreach_status: statusVal, notes })
-  });
-  toast(res.ok ? 'YC outreach saved' : 'Save failed', !res.ok);
-  if (res.ok && statusVal) loadYc();
-}
-function renderYc() {
-  const data = YC || {};
-  const sum = data.summary || {};
-  const items = data.items || [];
-  const btn = document.getElementById('btnSyncYc');
-  btn.disabled = Boolean(data.is_syncing);
-  btn.textContent = data.is_syncing ? 'Scanning...' : 'Sync YC India';
-  const last = data.last_sync || {};
-  const lastTxt = last.status === 'ok'
-    ? `Found ${last.india_yc_hiring ?? 0} India YC hiring (of ${last.total_yc_hiring ?? 0} global) • ${last.ats_boards_found ?? 0} live ATS • +${last.new_jobs ?? 0} new jobs`
-    : (last.status === 'error' ? `Sync error: ${last.message}` : 'Click Sync YC India to refresh.');
-  document.getElementById('ycStatusLine').textContent = `${lastTxt} • Total: ${sum.total || 0} | With ATS: ${sum.with_ats || 0} | Open Backend Jobs: ${sum.with_open_jobs || 0} | Contacted: ${sum.contacted || 0}`;
-  document.getElementById('tabYc').textContent = `YC India (${sum.total || 0})`;
-
-  if (!items.length) {
-    document.getElementById('ycWrap').innerHTML = `<div class="sub" style="padding:14px 0;">No YC India companies loaded yet. Click <b>Sync YC India</b>.</div>`;
-    return;
-  }
-  let html = `<table><thead><tr>
-    <th style="min-width:210px;">Company &amp; Batch</th>
-    <th style="min-width:260px;">What They Build</th>
-    <th style="min-width:120px;">ATS / Open Jobs</th>
-    <th style="min-width:230px;">Founder Outreach</th>
-    <th style="min-width:150px;">Status / Note</th>
-  </tr></thead><tbody>`;
-  items.forEach((c, idx) => {
-    const nid = `ycn_${idx}`;
-    const atsBadge = c.ats_type
-      ? `<span class="badge b-ok">${esc(c.ats_type)}</span>${c.open_backend_jobs > 0 ? `<div class="sub" style="color:var(--green);margin-top:3px;"><b>${esc(c.open_backend_jobs)}</b> open backend</div>` : `<div class="sub" style="margin-top:3px;">0 recent</div>`}`
-      : `<span class="sub">WAAS / Site</span>`;
-    html += `<tr>
-      <td>
-        <strong>${esc(c.name)}</strong> <span class="chip">${esc(c.batch || 'YC')}</span>
-        <div class="sub">${esc(c.locations || '')}${c.team_size ? ` &bull; ${esc(c.team_size)} ppl` : ''}</div>
-      </td>
-      <td>
-        <div class="sub">${esc(c.one_liner || '-')}</div>
-        <div class="row" style="margin-top:5px;gap:5px;">
-          <a class="btn small" href="${esc(c.yc_jobs_url)}" target="_blank" rel="noopener noreferrer">YC / WAAS</a>
-          ${c.website ? `<a class="btn small" href="${esc(c.website)}" target="_blank" rel="noopener noreferrer">Site</a>` : ''}
-        </div>
-      </td>
-      <td>${atsBadge}</td>
-      <td>
-        <div class="row" style="gap:5px;">
-          <a class="btn small" href="${esc(c.founder_search_url)}" target="_blank" rel="noopener noreferrer">Find CTO/Founder</a>
-          <button class="btn small primary" onclick="copyMsg('${encAttr(c.cold_email_body)}')">Copy Email</button>
-        </div>
-        <div class="sub" style="margin-top:4px;">Subj: ${esc(c.cold_email_subject || '')}</div>
-      </td>
-      <td>
-        <select onchange="saveYc('${encAttr(c.slug)}', this.value, '${nid}')">
-          <option value="not_contacted" ${c.outreach_status==='not_contacted'?'selected':''}>Not Contacted</option>
-          <option value="emailed" ${c.outreach_status==='emailed'?'selected':''}>Emailed</option>
-          <option value="dm_sent" ${c.outreach_status==='dm_sent'?'selected':''}>DM Sent</option>
-          <option value="replied" ${c.outreach_status==='replied'?'selected':''}>Replied</option>
-          <option value="interview" ${c.outreach_status==='interview'?'selected':''}>Interview</option>
-          <option value="skipped" ${c.outreach_status==='skipped'?'selected':''}>Skipped</option>
-        </select>
-        <input class="contact" id="${nid}" value="${esc(c.notes || '')}" placeholder="Founder name/email..." onblur="saveYc('${encAttr(c.slug)}', null, '${nid}')" />
-      </td>
-    </tr>`;
-  });
-  html += `</tbody></table>`;
-  document.getElementById('ycWrap').innerHTML = html;
-}
-async function loadAccepted() {
-  const st = document.getElementById('accFilter')?.value || '';
-  const res = await api('/api/accepted?days=24&status=' + encodeURIComponent(st));
-  if (res.ok) { ACCEPTED = res.data; renderAccepted(); }
 }
 async function syncAcceptedNow() {
   const res = await api('/api/accepted/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ max_days: 24 }) });
@@ -573,81 +500,62 @@ async function saveAccepted(profileUrl, statusVal, msgId, compId) {
   toast(res.ok ? 'Saved' : 'Save failed', !res.ok);
   if (res.ok && statusVal) loadAccepted();
 }
-async function copyFromEl(elId) {
-  try {
-    const val = document.getElementById(elId)?.value || '';
-    await navigator.clipboard.writeText(val);
-    toast('Personalized message copied');
-  } catch (e) {
-    toast('Clipboard blocked', true);
-  }
+async function syncYcNow() {
+  const res = await api('/api/yc/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+  toast(res.data.message || 'Scanning YC...', !res.ok);
+  await loadYc();
 }
-function renderAccepted() {
-  const data = ACCEPTED || {};
-  const sum = data.summary || {};
-  const items = data.items || [];
-  const btn = document.getElementById('btnSyncAcc');
-  btn.disabled = Boolean(data.is_syncing);
-  btn.textContent = data.is_syncing ? 'Syncing...' : 'Sync Last 24d';
-  const lastRes = data.last_sync || {};
-  const lastText = lastRes.status === 'error'
-    ? `Last sync error: ${lastRes.message || 'failed'}`
-    : (lastRes.status === 'ok'
-        ? `Synced ${lastRes.scraped ?? 0} profiles → ${lastRes.kept_within_days ?? 0} accepted in last 24d (${lastRes.matched_open_jobs ?? 0} matched to open jobs)`
-        : 'Click Sync Last 24d to pull accepted LinkedIn connections.');
-  document.getElementById('accStatusLine').textContent = `${lastText} • Total: ${sum.total || 0} | Pending: ${sum.pending || 0} | Sent: ${sum.sent || 0} | Replied/Ref: ${sum.positive || 0}`;
-  document.getElementById('tabAccepted').textContent = `Accepted (24d: ${sum.pending || 0})`;
-
-  if (!items.length) {
-    document.getElementById('acceptedWrap').innerHTML = `<div class="sub" style="padding:14px 0;">No accepted connections recorded for the last 24 days yet. Click <b>Sync Last 24d</b>.</div>`;
-    return;
-  }
-  let html = `<table><thead><tr>
-    <th style="min-width:210px;">Person &amp; Company</th>
-    <th style="min-width:190px;">Open Role in DB</th>
-    <th style="min-width:340px;">Personalized Message (editable)</th>
-    <th style="min-width:130px;">Status</th>
-  </tr></thead><tbody>`;
-  items.forEach((it, idx) => {
-    const mid = `amsg_${idx}`;
-    const cid = `acomp_${idx}`;
-    const encUrl = encAttr(it.profile_url);
-    const jobCell = it.matched_job_rowid
-      ? `<a href="${esc(it.matched_job_url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(it.matched_job_title)}</strong></a>
-         <div class="sub">${it.matched_fit_score ? esc(it.matched_fit_score) + '/10' : ''}</div>
-         ${it.has_tailored_pdf ? `<a class="btn small" style="margin-top:4px;" href="/api/resume/${esc(it.matched_job_rowid)}" target="_blank" rel="noopener noreferrer">Open PDF</a>` : ''}`
-      : `<span class="sub">No open role in DB yet (general intro ready)</span>`;
-    html += `<tr>
-      <td>
-        <a href="${esc(it.profile_url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(it.person_name)}</strong></a>
-        <div class="sub">${esc(it.connected_label || (it.days_ago != null ? it.days_ago + 'd ago' : ''))}</div>
-        <div class="sub" style="margin-top:3px;">${esc(it.headline || '')}</div>
-        <input class="contact" style="width:175px;" id="${cid}" value="${esc(it.company || '')}" placeholder="Company..." onblur="saveAccepted(decodeURIComponent('${encUrl}'), null, '${mid}', '${cid}')" />
-      </td>
-      <td>${jobCell}</td>
-      <td>
-        <textarea id="${mid}" style="width:100%;min-height:76px;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px;" onblur="saveAccepted(decodeURIComponent('${encUrl}'), null, '${mid}', '${cid}')">${esc(it.personalized_msg || '')}</textarea>
-        <div class="row" style="margin-top:5px;">
-          <button class="btn small primary" onclick="copyFromEl('${mid}')">Copy Msg</button>
-          <a class="btn small" href="${esc(it.profile_url)}" target="_blank" rel="noopener noreferrer">Open Profile</a>
-        </div>
-      </td>
-      <td>
-        <select onchange="saveAccepted(decodeURIComponent('${encUrl}'), this.value, '${mid}', '${cid}')">
-          <option value="pending" ${it.msg_status==='pending'?'selected':''}>Pending</option>
-          <option value="sent" ${it.msg_status==='sent'?'selected':''}>DM Sent</option>
-          <option value="replied" ${it.msg_status==='replied'?'selected':''}>Replied</option>
-          <option value="referred" ${it.msg_status==='referred'?'selected':''}>Referred</option>
-          <option value="skipped" ${it.msg_status==='skipped'?'selected':''}>Skipped</option>
-        </select>
-      </td>
-    </tr>`;
+async function saveYc(slug, statusVal, noteId) {
+  const notes = noteId ? (document.getElementById(noteId)?.value ?? null) : null;
+  const res = await api('/api/yc/update', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ slug, outreach_status: statusVal, notes })
   });
-  html += `</tbody></table>`;
-  document.getElementById('acceptedWrap').innerHTML = html;
+  toast(res.ok ? 'YC outreach saved' : 'Save failed', !res.ok);
+  if (res.ok && statusVal) loadYc();
+}
+
+async function loadStatus() {
+  const res = await api('/api/status');
+  if (res.ok) { STATE = res.data; renderStatus(); }
+}
+async function loadJobs() {
+  const q = document.getElementById('filterQuery')?.value || '';
+  const res = await api('/api/jobs?' + new URLSearchParams({ view: VIEW, query: q, limit: '100' }).toString());
+  if (res.ok) { JOBS = res.data; renderKpis(); renderJobs(); }
+}
+async function loadApplied() {
+  const res = await api('/api/jobs?view=applied&limit=80');
+  if (res.ok) { APPLIED = res.data; renderKpis(); renderApplied(); }
+}
+async function loadAccepted() {
+  const st = document.getElementById('accFilter')?.value ?? 'pending';
+  const res = await api('/api/accepted?days=24&status=' + encodeURIComponent(st));
+  if (res.ok) { ACCEPTED = res.data; renderKpis(); renderAccepted(); }
+}
+async function loadYc() {
+  const q = document.getElementById('ycQuery')?.value || '';
+  const st = document.getElementById('ycFilter')?.value ?? 'not_contacted';
+  const res = await api('/api/yc?query=' + encodeURIComponent(q) + '&status=' + encodeURIComponent(st));
+  if (res.ok) { YC = res.data; renderKpis(); renderYc(); }
 }
 async function refresh() {
-  await Promise.all([loadStatus(), loadJobs(), loadAccepted(), loadYc()]);
+  await Promise.all([loadStatus(), loadJobs(), loadApplied(), loadAccepted(), loadYc()]);
+}
+
+function renderKpis() {
+  const jsum = JOBS?.summary || {};
+  const asum = ACCEPTED?.summary || {};
+  const ysum = YC?.summary || {};
+  const thr = STATE?.config?.tailor_threshold || 7;
+  document.getElementById('kpiRow').innerHTML = `
+    <a class="kpi" href="#secJobs"><div class="sub">To Apply (&le;7d)</div><div class="n">${esc(jsum.recent || 0)}</div></a>
+    <a class="kpi" href="#secJobs"><div class="sub">Good Fit (&ge;${esc(thr)})</div><div class="n" style="color:var(--green);">${esc(jsum.good_fit || 0)}</div></a>
+    <a class="kpi" href="#secJobs"><div class="sub">PDF Ready</div><div class="n" style="color:var(--accent);">${esc(jsum.pdf_ready || 0)}</div></a>
+    <a class="kpi" href="#secApplied"><div class="sub">Applied &amp; Tracked</div><div class="n" style="color:var(--violet);">${esc(jsum.applied || 0)}</div></a>
+    <a class="kpi" href="#secAccepted"><div class="sub">Accepted Pending DM</div><div class="n" style="color:var(--amber);">${esc(asum.pending || 0)}</div></a>
+    <a class="kpi" href="#secYc"><div class="sub">YC India Startups</div><div class="n">${esc(ysum.total || 0)}</div></a>
+  `;
 }
 
 function renderStatus() {
@@ -668,11 +576,11 @@ function renderStatus() {
 
   const chips = Object.entries(steps).map(([k, v]) => {
     const st = v.status || 'idle';
-    const detail = k === 'prune' ? `${v.deleted_old ?? 0} old removed`
-      : k === 'scan' ? `+${v.total_new ?? 0} new / ${v.total_found ?? 0}`
-      : k === 'filter' ? `${v.kept ?? 0} kept, ${v.filtered_out ?? 0} dropped`
-      : k === 'fetch_jd' ? `${v.fetched ?? 0} fetched, ${v.rejected_yoe ?? 0} >4y`
-      : k === 'rate' ? `${v.rated ?? 0} rated (${v.good_fit ?? 0} good)`
+    const detail = k === 'prune' ? `${v.deleted_old ?? 0} old`
+      : k === 'scan' ? `+${v.total_new ?? 0} new`
+      : k === 'filter' ? `${v.kept ?? 0} kept`
+      : k === 'fetch_jd' ? `${v.fetched ?? 0} JDs`
+      : k === 'rate' ? `${v.rated ?? 0} rated`
       : k === 'tailor' ? `${v.tailored ?? 0} PDFs`
       : st;
     return `<span class="badge ${st==='ok'?'b-ok':(st==='skipped'?'b-idle':'b-bad')}">${esc(k)}: ${esc(detail)}</span>`;
@@ -683,7 +591,7 @@ function renderStatus() {
     card.style.display = 'block';
     card.innerHTML = `<div class="row" style="justify-content:space-between;">
       <div class="row">${chips || '<span class="sub">No run summary yet. Click Run Now.</span>'}</div>
-      <span class="sub">Schedule: ${esc(sched.status || '-')}</span>
+      <span class="sub">Auto schedule: ${esc(sched.status || '-')} (07:30, 13:30, 19:30 IST)</span>
     </div>${SHOW_LOG ? `<pre>${esc(s.log_tail || '(empty)')}</pre>` : ''}`;
   } else {
     card.style.display = 'none';
@@ -691,29 +599,18 @@ function renderStatus() {
 }
 
 function renderJobs() {
-  const sum = JOBS?.summary || {};
   const list = JOBS?.jobs || [];
-  const thr = STATE?.config?.tailor_threshold || 7;
-
-  document.getElementById('kpiRow').innerHTML = `
-    <div class="kpi"><div class="sub">Recent (&le;7d)</div><div class="n">${esc(sum.recent || 0)}</div></div>
-    <div class="kpi"><div class="sub">Good Fit (&ge;${esc(thr)})</div><div class="n" style="color:var(--green);">${esc(sum.good_fit || 0)}</div></div>
-    <div class="kpi"><div class="sub">PDF Ready</div><div class="n" style="color:var(--accent);">${esc(sum.pdf_ready || 0)}</div></div>
-    <div class="kpi"><div class="sub">Applied</div><div class="n">${esc(sum.applied || 0)}</div></div>
-    <div class="kpi"><div class="sub">Referrals Tracked</div><div class="n" style="color:var(--amber);">${esc(sum.referrals_asked || 0)}</div></div>
-  `;
-
+  document.getElementById('jobsSub').textContent = `(${list.length} shown)`;
   if (!list.length) {
-    document.getElementById('jobsWrap').innerHTML = `<div class="sub" style="padding:14px 0;">No matching jobs in this view.</div>`;
+    document.getElementById('jobsWrap').innerHTML = `<div class="sub" style="padding:10px 0;">No unapplied jobs in this filter.</div>`;
     return;
   }
-
   let html = `<table><thead><tr>
-    <th style="min-width:230px;">Job &amp; Link</th>
+    <th style="min-width:240px;">Job &amp; Link</th>
     <th style="min-width:240px;">Fit /10 &amp; Reason</th>
-    <th style="min-width:110px;">Resume PDF</th>
-    <th style="min-width:120px;">Apply</th>
-    <th style="min-width:225px;">Referral &amp; Message</th>
+    <th style="min-width:105px;">Resume</th>
+    <th style="min-width:145px;">Apply</th>
+    <th style="min-width:225px;">Referral &amp; Msg</th>
   </tr></thead><tbody>`;
 
   for (const j of list) {
@@ -726,12 +623,11 @@ function renderJobs() {
          <div class="sub" style="margin-top:4px;">${esc(j.reason || '')}</div>
          <div>${skills}</div>`
       : `<span class="badge b-idle">${j.has_jd ? 'Pending Rating' : 'JD Pending'}</span>`;
-
     const pdfHtml = j.has_pdf
-      ? `<a class="btn small" href="/api/resume/${esc(j.rowid)}" target="_blank" rel="noopener noreferrer">Open PDF</a>`
+      ? `<a class="btn small primary" href="/api/resume/${esc(j.rowid)}" target="_blank" rel="noopener noreferrer">Open PDF</a>`
       : (j.has_jd ? `<button class="btn small" onclick="tailorOne(${j.rowid})">Tailor</button>` : `<span class="sub">—</span>`);
-
     const cid = `refc_${j.rowid}`;
+
     html += `<tr>
       <td>
         <a href="${esc(j.url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(j.title)}</strong></a>
@@ -741,12 +637,10 @@ function renderJobs() {
       <td>${fitHtml}</td>
       <td>${pdfHtml}</td>
       <td>
-        <select onchange="setApply(${j.rowid}, this.value)">
-          <option value="not_applied" ${j.apply_status==='not_applied'?'selected':''}>Not Applied</option>
-          <option value="applied" ${j.apply_status==='applied'?'selected':''}>Applied</option>
-          <option value="skipped" ${j.apply_status==='skipped'?'selected':''}>Skipped</option>
-        </select>
-        ${j.applied_at ? `<div class="sub" style="margin-top:3px;">${esc(shortDate(j.applied_at))}</div>` : ''}
+        <div class="row" style="gap:5px;">
+          <button class="btn small done" onclick="setApply(${j.rowid}, 'applied')">Applied ✓</button>
+          <button class="btn small" onclick="setApply(${j.rowid}, 'skipped')">Skip</button>
+        </div>
       </td>
       <td>
         <div class="row" style="gap:5px;">
@@ -757,30 +651,171 @@ function renderJobs() {
             <option value="referred" ${j.referral_status==='referred'?'selected':''}>Referred</option>
           </select>
           <a class="btn small" href="${esc(j.linkedin_people_url)}" target="_blank" rel="noopener noreferrer">People</a>
-          <button class="btn small" onclick="copyMsg('${encAttr(j.referral_message)}')">Copy Msg</button>
+          <button class="btn small" onclick="copyMsg('${encAttr(j.referral_message)}', 'Referral DM')">Copy Msg</button>
         </div>
         <input class="contact" type="text" id="${cid}" value="${esc(j.referral_contact || '')}" placeholder="Contact name..." onblur="setRef(${j.rowid}, document.getElementById('refs_${j.rowid}').value, '${cid}')" />
       </td>
     </tr>`;
   }
-
   html += `</tbody></table>`;
   document.getElementById('jobsWrap').innerHTML = html;
 }
 
+function renderApplied() {
+  const all = APPLIED?.jobs || [];
+  all.sort((a, b) => String(b.applied_at || b.discovered_at || '').localeCompare(String(a.applied_at || a.discovered_at || '')));
+  const shown = SHOW_ALL_APPLIED ? all : all.slice(0, 8);
+  document.getElementById('appliedSub').textContent = `(${all.length} total • newest first)`;
+  document.getElementById('btnToggleApplied').textContent = SHOW_ALL_APPLIED ? 'Show top 8' : `Show all (${all.length})`;
+  if (!all.length) {
+    document.getElementById('appliedWrap').innerHTML = `<div class="sub">When you click <b>Applied ✓</b> on any job above, it moves right here immediately so you can track it.</div>`;
+    return;
+  }
+  let html = `<table><thead><tr>
+    <th>Role &amp; Company</th><th>Applied At</th><th>Fit</th><th>Resume</th><th>Referral Status</th><th>Undo</th>
+  </tr></thead><tbody>`;
+  for (const j of shown) {
+    html += `<tr>
+      <td><a href="${esc(j.url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(j.title)}</strong></a> <span class="sub">@ ${esc(j.company)}</span></td>
+      <td class="sub">${esc(shortDate(j.applied_at || j.discovered_at))}</td>
+      <td>${j.fit_score ? `<b>${esc(j.fit_score)}/10</b>` : '<span class="sub">—</span>'}</td>
+      <td>${j.has_pdf ? `<a class="btn small" href="/api/resume/${esc(j.rowid)}" target="_blank" rel="noopener noreferrer">PDF</a>` : '<span class="sub">—</span>'}</td>
+      <td><span class="badge b-ok">${esc(j.referral_status || 'not_asked')}</span></td>
+      <td><button class="btn small" onclick="setApply(${j.rowid}, 'not_applied')">Undo</button></td>
+    </tr>`;
+  }
+  html += `</tbody></table>`;
+  document.getElementById('appliedWrap').innerHTML = html;
+}
+
+function renderAccepted() {
+  const data = ACCEPTED || {};
+  const sum = data.summary || {};
+  const all = data.items || [];
+  const shown = SHOW_ALL_ACC ? all : all.slice(0, 10);
+  const btn = document.getElementById('btnSyncAcc');
+  btn.disabled = Boolean(data.is_syncing);
+  btn.textContent = data.is_syncing ? 'Syncing...' : 'Sync Last 24d';
+  document.getElementById('btnToggleAcc').textContent = SHOW_ALL_ACC ? 'Show top 10' : `Show all (${all.length})`;
+  const last = data.last_sync || {};
+  const info = last.status === 'ok'
+    ? `Synced ${last.scraped ?? 0} → ${last.kept_within_days ?? 0} within 24d (${last.matched_open_jobs ?? 0} matched to open jobs)`
+    : (last.status === 'error' ? `Sync error: ${last.message}` : `Total: ${sum.total || 0} • Pending: ${sum.pending || 0} • Sent: ${sum.sent || 0} • Replied/Ref: ${sum.positive || 0}`);
+  document.getElementById('accStatusLine').textContent = info;
+
+  if (!all.length) {
+    document.getElementById('acceptedWrap').innerHTML = `<div class="sub" style="padding:8px 0;">No items in this filter.</div>`;
+    return;
+  }
+  let html = `<table><thead><tr>
+    <th style="min-width:210px;">Person &amp; Company</th>
+    <th style="min-width:170px;">Open Role in DB</th>
+    <th style="min-width:340px;">Personalized Message (editable)</th>
+    <th style="min-width:130px;">Status</th>
+  </tr></thead><tbody>`;
+  shown.forEach((it, idx) => {
+    const mid = `amsg_${idx}`, cid = `acomp_${idx}`, encUrl = encAttr(it.profile_url);
+    const jobCell = it.matched_job_rowid
+      ? `<a href="${esc(it.matched_job_url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(it.matched_job_title)}</strong></a>
+         ${it.has_tailored_pdf ? `<div><a class="btn small" style="margin-top:4px;" href="/api/resume/${esc(it.matched_job_rowid)}" target="_blank" rel="noopener noreferrer">Open PDF</a></div>` : ''}`
+      : `<span class="sub">No open role in DB yet</span>`;
+    html += `<tr>
+      <td>
+        <a href="${esc(it.profile_url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(it.person_name)}</strong></a>
+        <div class="sub">${esc(it.connected_label || '')}</div>
+        <input class="contact" style="width:175px;" id="${cid}" value="${esc(it.company || '')}" placeholder="Company..." onblur="saveAccepted(decodeURIComponent('${encUrl}'), null, '${mid}', '${cid}')" />
+      </td>
+      <td>${jobCell}</td>
+      <td>
+        <textarea id="${mid}" style="width:100%;min-height:68px;" onblur="saveAccepted(decodeURIComponent('${encUrl}'), null, '${mid}', '${cid}')">${esc(it.personalized_msg || '')}</textarea>
+        <div class="row" style="margin-top:4px;">
+          <button class="btn small primary" onclick="copyFromEl('${mid}')">Copy Msg</button>
+          <a class="btn small" href="${esc(it.profile_url)}" target="_blank" rel="noopener noreferrer">Open Profile</a>
+        </div>
+      </td>
+      <td>
+        <select onchange="saveAccepted(decodeURIComponent('${encUrl}'), this.value, '${mid}', '${cid}')">
+          <option value="pending" ${it.msg_status==='pending'?'selected':''}>Pending</option>
+          <option value="sent" ${it.msg_status==='sent'?'selected':''}>DM Sent</option>
+          <option value="replied" ${it.msg_status==='replied'?'selected':''}>Replied</option>
+          <option value="referred" ${it.msg_status==='referred'?'selected':''}>Referred</option>
+          <option value="skipped" ${it.msg_status==='skipped'?'selected':''}>Skipped</option>
+        </select>
+      </td>
+    </tr>`;
+  });
+  html += `</tbody></table>`;
+  document.getElementById('acceptedWrap').innerHTML = html;
+}
+
+function renderYc() {
+  const data = YC || {};
+  const sum = data.summary || {};
+  const all = data.items || [];
+  const shown = SHOW_ALL_YC ? all : all.slice(0, 10);
+  const btn = document.getElementById('btnSyncYc');
+  btn.disabled = Boolean(data.is_syncing);
+  btn.textContent = data.is_syncing ? 'Scanning...' : 'Sync YC India';
+  document.getElementById('btnToggleYc').textContent = SHOW_ALL_YC ? 'Show top 10' : `Show all (${all.length})`;
+  const last = data.last_sync || {};
+  document.getElementById('ycStatusLine').textContent = last.status === 'ok'
+    ? `${last.india_yc_hiring ?? 0} YC India hiring • ${last.ats_boards_found ?? 0} live ATS • +${last.new_jobs ?? 0} new jobs`
+    : `Total: ${sum.total || 0} • With ATS: ${sum.with_ats || 0} • Contacted: ${sum.contacted || 0} (newest batches first)`;
+
+  if (!all.length) {
+    document.getElementById('ycWrap').innerHTML = `<div class="sub" style="padding:8px 0;">No YC India startups in this filter.</div>`;
+    return;
+  }
+  let html = `<table><thead><tr>
+    <th style="min-width:200px;">Company &amp; Batch</th>
+    <th style="min-width:250px;">What They Build</th>
+    <th style="min-width:230px;">Founder Outreach</th>
+    <th style="min-width:150px;">Status / Note</th>
+  </tr></thead><tbody>`;
+  shown.forEach((c, idx) => {
+    const nid = `ycn_${idx}`;
+    html += `<tr>
+      <td>
+        <strong>${esc(c.name)}</strong> <span class="chip">${esc(c.batch || 'YC')}</span>
+        <div class="sub">${esc(c.locations || '')}${c.team_size ? ` &bull; ${esc(c.team_size)} ppl` : ''}</div>
+        ${c.ats_type ? `<span class="badge b-ok" style="margin-top:3px;">${esc(c.ats_type)}</span>` : ''}
+      </td>
+      <td>
+        <div class="sub">${esc(c.one_liner || '-')}</div>
+        <div class="row" style="margin-top:4px;gap:5px;">
+          <a class="btn small" href="${esc(c.yc_jobs_url)}" target="_blank" rel="noopener noreferrer">YC / WAAS</a>
+          ${c.website ? `<a class="btn small" href="${esc(c.website)}" target="_blank" rel="noopener noreferrer">Site</a>` : ''}
+        </div>
+      </td>
+      <td>
+        <div class="row" style="gap:5px;">
+          <a class="btn small" href="${esc(c.founder_search_url)}" target="_blank" rel="noopener noreferrer">Find CTO/Founder</a>
+          <button class="btn small primary" onclick="copyMsg('${encAttr(c.cold_email_body)}', 'Founder email')">Copy Email</button>
+        </div>
+        <div class="sub" style="margin-top:3px;">${esc(c.cold_email_subject || '')}</div>
+      </td>
+      <td>
+        <select onchange="saveYc(decodeURIComponent('${encAttr(c.slug)}'), this.value, '${nid}')">
+          <option value="not_contacted" ${c.outreach_status==='not_contacted'?'selected':''}>Not Contacted</option>
+          <option value="emailed" ${c.outreach_status==='emailed'?'selected':''}>Emailed</option>
+          <option value="dm_sent" ${c.outreach_status==='dm_sent'?'selected':''}>DM Sent</option>
+          <option value="replied" ${c.outreach_status==='replied'?'selected':''}>Replied</option>
+          <option value="interview" ${c.outreach_status==='interview'?'selected':''}>Interview</option>
+          <option value="skipped" ${c.outreach_status==='skipped'?'selected':''}>Skipped</option>
+        </select>
+        <input class="contact" id="${nid}" value="${esc(c.notes || '')}" placeholder="Founder name/email..." onblur="saveYc(decodeURIComponent('${encAttr(c.slug)}'), null, '${nid}')" />
+      </td>
+    </tr>`;
+  });
+  html += `</tbody></table>`;
+  document.getElementById('ycWrap').innerHTML = html;
+}
+
 refresh();
 setInterval(() => {
-  if (STATE?.is_running) {
-    loadStatus().then(() => {
-      if (!STATE?.is_running) loadJobs();
-    });
-  }
-  if (ACCEPTED?.is_syncing) {
-    loadAccepted();
-  }
-  if (YC?.is_syncing) {
-    loadYc();
-  }
+  if (STATE?.is_running) loadStatus().then(() => { if (!STATE?.is_running) refresh(); });
+  if (ACCEPTED?.is_syncing) loadAccepted();
+  if (YC?.is_syncing) loadYc();
 }, 3000);
 </script>
 </body>
@@ -1013,7 +1048,7 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="ApplyPilot Automated Job Feed UI")
+    parser = argparse.ArgumentParser(description="ApplyPilot Single-Screen Queue UI")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8501)
     parser.add_argument("--no-browser", action="store_true")
@@ -1023,12 +1058,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server = ThreadingHTTPServer((args.host, args.port), AutoJobsUIHandler)
     except OSError:
-        print(f"ApplyPilot Auto Jobs UI is already running at {url}")
+        print(f"ApplyPilot Queue UI is already running at {url}")
         if not args.no_browser:
             webbrowser.open(url)
         return 0
 
-    print(f"ApplyPilot Auto Jobs UI running at {url} (Ctrl+C to stop)")
+    print(f"ApplyPilot Queue UI running at {url} (Ctrl+C to stop)")
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

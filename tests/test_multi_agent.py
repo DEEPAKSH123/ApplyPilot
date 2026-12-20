@@ -461,7 +461,10 @@ class MultiAgentPipelineTests(unittest.TestCase):
         try:
             with patch.object(ui_server, "DB_PATH", self.db_path):
                 html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
-                self.assertIn("ApplyPilot — Automated Job Feed", html)
+                self.assertIn("ApplyPilot — Today's Queue", html)
+                self.assertIn("Applied &amp; Tracked", html)
+                self.assertIn("LinkedIn Accepted (Last 24 Days)", html)
+                self.assertIn("YC India Startups Hiring", html)
                 self.assertNotIn("window.open(", html)
 
                 status = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status").read().decode("utf-8"))
