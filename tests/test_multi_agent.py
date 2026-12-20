@@ -23,6 +23,7 @@ from applypilot.multi_agent import (
     contracts,
     lifecycle_db,
     orchestrator,
+    simple_search,
     ui_server,
 )
 
@@ -49,7 +50,9 @@ def _create_sample_db(db_path: Path) -> None:
             num_applicants INTEGER,
             required_skills TEXT,
             matched_profile TEXT,
-            channel_bucket TEXT
+            channel_bucket TEXT,
+            date_posted TEXT,
+            referral_status TEXT
         )
         """
     )
@@ -83,7 +86,7 @@ def _create_sample_db(db_path: Path) -> None:
         ("https://referral-community.kadegree.in/openings/99", "https://referral-community.kadegree.in/openings/99", "Backend Software Engineer", "ScaleUp", "Bengaluru, India", "kadegree_community", "2026-12-19T14:00:00+00:00", 8, "Go, Redis, Kafka distributed systems. 1-3 yrs.", "Go, Redis, Kafka distributed systems. 1-3 yrs.", None, None, None, None, 15, '["Go", "Redis"]', "go_backend", "referral"),
     ]
     conn.executemany(
-        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
         rows,
     )
     conn.execute(
@@ -247,33 +250,53 @@ class MultiAgentPipelineTests(unittest.TestCase):
             self.assertTrue(lock_file.exists())
         self.assertFalse(lock_file.exists())
 
-    def test_ui_server_endpoints(self) -> None:
-        conn = lifecycle_db.get_lifecycle_connection(self.db_path)
-        lifecycle_db.upsert_job_lifecycle(conn, 1, title="Backend Engineer", company="AcmePay", state="optimized", hitl_status="pending")
-        conn.close()
+    def test_simple_search_auto_cooldown_and_source_isolation(self) -> None:
+        state_file = self.tmp_dir / "search_state.json"
+        with patch.object(simple_search, "SEARCH_STATE_FILE", state_file), \
+             patch.object(simple_search, "_LIVE_STATE", None):
+            calls: list[str] = []
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.MultiAgentUIHandler)
+            def fake_runner(src: str, hours: int) -> dict:
+                calls.append(src)
+                if src == "indeed":
+                    raise RuntimeError("timeout")
+                return {"found": 5, "new": 2}
+
+            ok, _ = simple_search.start_search_run(
+                trigger="manual",
+                sources=["ats", "indeed"],
+                source_runner=fake_runner,
+                blocking=True,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(calls, ["ats", "indeed"])
+            st = simple_search.get_search_state()
+            self.assertEqual(st["source_results"]["ats"]["status"], "ok")
+            self.assertEqual(st["source_results"]["indeed"]["status"], "error")
+            self.assertEqual(st["total_found"], 5)
+            self.assertEqual(st["total_new"], 2)
+
+            # Immediately after a run, auto-search MUST respect cooldown and skip
+            auto = simple_search.maybe_trigger_auto_search()
+            self.assertFalse(auto["triggered"])
+
+    def test_ui_server_endpoints(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.SimpleJobHelperHandler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             with patch.object(ui_server, "DB_PATH", self.db_path):
                 html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
-                self.assertIn("ApplyPilot — Multi-Agent Auto-Apply", html)
+                self.assertIn("Simple 5-Step Job Helper", html)
                 self.assertNotIn("window.open(", html)
 
-                state = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
-                self.assertEqual(state["counts"]["total"], 1)
+                jobs_resp = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs?limit=20").read().decode("utf-8"))
+                self.assertGreaterEqual(jobs_resp["summary"]["total_jobs"], 1)
+                self.assertTrue(all(j["url"].startswith("http") for j in jobs_resp["jobs"]))
 
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/items/1/hitl",
-                    data=json.dumps({"hitl_status": "approved"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                resp = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
-                self.assertTrue(resp["ok"])
-                self.assertEqual(resp["hitl_status"], "approved")
+                status = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/search/status").read().decode("utf-8"))
+                self.assertIn("source_results", status)
         finally:
             server.shutdown()
             server.server_close()
