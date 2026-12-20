@@ -453,6 +453,35 @@ class MultiAgentPipelineTests(unittest.TestCase):
         self.assertEqual(listing["items"][0]["notes"], "founder@cardboard.ai")
         self.assertIn("Meesho", listing["items"][0]["cold_email_body"])
 
+    def test_jit_tailor_preserves_tex_template_and_blocks_fake_skills(self) -> None:
+        from applypilot.scoring import jit_tailor
+        from pathlib import Path
+
+        filtered = jit_tailor._filter_allowed_skills("Java, RabbitMQ, AWS, Go, Hibernate", "languages")
+        self.assertTrue(filtered.startswith("Java, Go"))
+        self.assertNotIn("RabbitMQ", filtered)
+        self.assertNotIn("AWS", filtered)
+        self.assertIn("Python", filtered)
+        self.assertIn("SQL", filtered)
+
+        base_tex = Path(r"D:\ApplyPilot_Workspace\data\resume.tex")
+        if base_tex.is_file():
+            raw = base_tex.read_text(encoding="utf-8")
+            edits = jit_tailor._MinimalTexEdits(
+                header_role_title="Backend Engineer - Go & Java",
+                profile_summary="Backend Engineer at Meesho with two years of experience reducing reconciliation time by 95%.",
+                languages="Go, Java, Python, SQL",
+                backend="Spring Boot, REST APIs, Microservices, Distributed Systems, Concurrency, Goroutines",
+                messaging_and_caching="Apache Kafka, Redis, Event-Driven Architecture, Asynchronous Processing",
+                databases_and_cloud="MySQL, BigQuery, GCP, Google Cloud Storage, Cloud Functions",
+                tools_and_concepts="Docker, Git, Metabase, Grafana, API Optimization, Query Optimization, Rate Limiting, Circuit Breakers, Fault Tolerance, Idempotency",
+            )
+            out = jit_tailor.apply_minimal_tex_edits(raw, edits)
+            self.assertIn(r"\documentclass[letterpaper,10pt]{article}", out)
+            self.assertIn(r"Backend Engineer - Go \& Java", out)
+            self.assertIn(r"\textbf{95\%}", out)
+            self.assertIn("RV College of Engineering", out)
+
     def test_ui_server_endpoints(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.AutoJobsUIHandler)
         port = server.server_address[1]
