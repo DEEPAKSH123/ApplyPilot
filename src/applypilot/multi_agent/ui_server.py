@@ -45,6 +45,7 @@ from applypilot.multi_agent.auto_pipeline import (
 )
 from applypilot.multi_agent.contracts import load_json_safe
 from applypilot.multi_agent.link_checker import check_job_link
+from applypilot.multi_agent.yc_scanner import list_yc_companies, run_yc_india_scan, update_yc_outreach
 
 load_env()
 
@@ -54,6 +55,9 @@ _LAST_TAILOR_MSG = ""
 _SYNC_LOCK = threading.Lock()
 _IS_SYNCING_ACCEPTED = False
 _LAST_SYNC_RESULT: dict[str, Any] = {}
+_YC_LOCK = threading.Lock()
+_IS_SYNCING_YC = False
+_LAST_YC_RESULT: dict[str, Any] = {}
 
 
 def _read_log_tail(max_lines: int = 45) -> str:
@@ -140,6 +144,27 @@ def _launch_accepted_sync_bg(max_days: int = DEFAULT_LOOKBACK_DAYS) -> tuple[boo
     return True, f"Syncing LinkedIn connections accepted in the last {max_days} days..."
 
 
+def _launch_yc_sync_bg() -> tuple[bool, str]:
+    global _IS_SYNCING_YC, _LAST_YC_RESULT
+    with _YC_LOCK:
+        if _IS_SYNCING_YC:
+            return False, "YC India scan is already running."
+        _IS_SYNCING_YC = True
+
+    def _runner() -> None:
+        global _IS_SYNCING_YC, _LAST_YC_RESULT
+        try:
+            _LAST_YC_RESULT = run_yc_india_scan(probe_ats=True, max_days=14)
+        except Exception as exc:
+            _LAST_YC_RESULT = {"status": "error", "message": str(exc)}
+        finally:
+            with _YC_LOCK:
+                _IS_SYNCING_YC = False
+
+    threading.Thread(target=_runner, daemon=True, name="yc-sync-bg").start()
+    return True, "Scanning YC India hiring startups + probing ATS boards..."
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -196,6 +221,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="row">
     <button class="btn small primary" id="tabJobs" onclick="switchTab('jobs')">Jobs</button>
     <button class="btn small" id="tabAccepted" onclick="switchTab('accepted')">Accepted (24d)</button>
+    <button class="btn small" id="tabYc" onclick="switchTab('yc')">YC India</button>
     <label class="sub">Auto-tailor &ge;</label>
     <select id="selThreshold" onchange="saveThreshold()">
       <option value="7">7 / 10</option>
@@ -254,12 +280,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="table-wrap" id="acceptedWrap"></div>
   </section>
+
+  <section class="card" id="ycSection" style="display:none;">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <div>
+        <strong>Y Combinator Startups Hiring in India (<code>yc-oss/api</code>)</strong>
+        <div class="sub" id="ycStatusLine">Sorted by newest batch first • Work at a Startup links + ready 4-line founder emails.</div>
+      </div>
+      <div class="row">
+        <input type="text" id="ycQuery" placeholder="Filter company, batch, domain..." oninput="clearTimeout(window._ycd); window._ycd=setTimeout(loadYc, 200)" style="min-width:190px;" />
+        <select id="ycFilter" onchange="loadYc()">
+          <option value="">All YC India</option>
+          <option value="not_contacted">Not Contacted</option>
+          <option value="emailed">Emailed</option>
+          <option value="dm_sent">DM Sent</option>
+          <option value="replied">Replied</option>
+          <option value="interview">Interview</option>
+        </select>
+        <button class="btn primary small" id="btnSyncYc" onclick="syncYcNow()">Sync YC India</button>
+      </div>
+    </div>
+    <div class="table-wrap" id="ycWrap"></div>
+  </section>
 </main>
 <div class="toast" id="toast"></div>
 <script>
 let STATE = null;
 let JOBS = null;
 let ACCEPTED = null;
+let YC = null;
 let TAB = 'jobs';
 let VIEW = 'all';
 let SHOW_LOG = false;
@@ -411,9 +460,98 @@ function switchTab(tab) {
   TAB = tab;
   document.getElementById('tabJobs').classList.toggle('primary', tab === 'jobs');
   document.getElementById('tabAccepted').classList.toggle('primary', tab === 'accepted');
+  document.getElementById('tabYc').classList.toggle('primary', tab === 'yc');
   document.getElementById('jobsSection').style.display = tab === 'jobs' ? 'block' : 'none';
   document.getElementById('acceptedSection').style.display = tab === 'accepted' ? 'block' : 'none';
+  document.getElementById('ycSection').style.display = tab === 'yc' ? 'block' : 'none';
   if (tab === 'accepted') loadAccepted();
+  if (tab === 'yc') loadYc();
+}
+async function loadYc() {
+  const q = document.getElementById('ycQuery')?.value || '';
+  const st = document.getElementById('ycFilter')?.value || '';
+  const res = await api('/api/yc?query=' + encodeURIComponent(q) + '&status=' + encodeURIComponent(st));
+  if (res.ok) { YC = res.data; renderYc(); }
+}
+async function syncYcNow() {
+  const res = await api('/api/yc/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+  toast(res.data.message || 'Scanning YC...', !res.ok);
+  await loadYc();
+}
+async function saveYc(slug, statusVal, noteId) {
+  const notes = noteId ? (document.getElementById(noteId)?.value ?? null) : null;
+  const res = await api('/api/yc/update', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ slug, outreach_status: statusVal, notes })
+  });
+  toast(res.ok ? 'YC outreach saved' : 'Save failed', !res.ok);
+  if (res.ok && statusVal) loadYc();
+}
+function renderYc() {
+  const data = YC || {};
+  const sum = data.summary || {};
+  const items = data.items || [];
+  const btn = document.getElementById('btnSyncYc');
+  btn.disabled = Boolean(data.is_syncing);
+  btn.textContent = data.is_syncing ? 'Scanning...' : 'Sync YC India';
+  const last = data.last_sync || {};
+  const lastTxt = last.status === 'ok'
+    ? `Found ${last.india_yc_hiring ?? 0} India YC hiring (of ${last.total_yc_hiring ?? 0} global) • ${last.ats_boards_found ?? 0} live ATS • +${last.new_jobs ?? 0} new jobs`
+    : (last.status === 'error' ? `Sync error: ${last.message}` : 'Click Sync YC India to refresh.');
+  document.getElementById('ycStatusLine').textContent = `${lastTxt} • Total: ${sum.total || 0} | With ATS: ${sum.with_ats || 0} | Open Backend Jobs: ${sum.with_open_jobs || 0} | Contacted: ${sum.contacted || 0}`;
+  document.getElementById('tabYc').textContent = `YC India (${sum.total || 0})`;
+
+  if (!items.length) {
+    document.getElementById('ycWrap').innerHTML = `<div class="sub" style="padding:14px 0;">No YC India companies loaded yet. Click <b>Sync YC India</b>.</div>`;
+    return;
+  }
+  let html = `<table><thead><tr>
+    <th style="min-width:210px;">Company &amp; Batch</th>
+    <th style="min-width:260px;">What They Build</th>
+    <th style="min-width:120px;">ATS / Open Jobs</th>
+    <th style="min-width:230px;">Founder Outreach</th>
+    <th style="min-width:150px;">Status / Note</th>
+  </tr></thead><tbody>`;
+  items.forEach((c, idx) => {
+    const nid = `ycn_${idx}`;
+    const atsBadge = c.ats_type
+      ? `<span class="badge b-ok">${esc(c.ats_type)}</span>${c.open_backend_jobs > 0 ? `<div class="sub" style="color:var(--green);margin-top:3px;"><b>${esc(c.open_backend_jobs)}</b> open backend</div>` : `<div class="sub" style="margin-top:3px;">0 recent</div>`}`
+      : `<span class="sub">WAAS / Site</span>`;
+    html += `<tr>
+      <td>
+        <strong>${esc(c.name)}</strong> <span class="chip">${esc(c.batch || 'YC')}</span>
+        <div class="sub">${esc(c.locations || '')}${c.team_size ? ` &bull; ${esc(c.team_size)} ppl` : ''}</div>
+      </td>
+      <td>
+        <div class="sub">${esc(c.one_liner || '-')}</div>
+        <div class="row" style="margin-top:5px;gap:5px;">
+          <a class="btn small" href="${esc(c.yc_jobs_url)}" target="_blank" rel="noopener noreferrer">YC / WAAS</a>
+          ${c.website ? `<a class="btn small" href="${esc(c.website)}" target="_blank" rel="noopener noreferrer">Site</a>` : ''}
+        </div>
+      </td>
+      <td>${atsBadge}</td>
+      <td>
+        <div class="row" style="gap:5px;">
+          <a class="btn small" href="${esc(c.founder_search_url)}" target="_blank" rel="noopener noreferrer">Find CTO/Founder</a>
+          <button class="btn small primary" onclick="copyMsg('${encAttr(c.cold_email_body)}')">Copy Email</button>
+        </div>
+        <div class="sub" style="margin-top:4px;">Subj: ${esc(c.cold_email_subject || '')}</div>
+      </td>
+      <td>
+        <select onchange="saveYc('${encAttr(c.slug)}', this.value, '${nid}')">
+          <option value="not_contacted" ${c.outreach_status==='not_contacted'?'selected':''}>Not Contacted</option>
+          <option value="emailed" ${c.outreach_status==='emailed'?'selected':''}>Emailed</option>
+          <option value="dm_sent" ${c.outreach_status==='dm_sent'?'selected':''}>DM Sent</option>
+          <option value="replied" ${c.outreach_status==='replied'?'selected':''}>Replied</option>
+          <option value="interview" ${c.outreach_status==='interview'?'selected':''}>Interview</option>
+          <option value="skipped" ${c.outreach_status==='skipped'?'selected':''}>Skipped</option>
+        </select>
+        <input class="contact" id="${nid}" value="${esc(c.notes || '')}" placeholder="Founder name/email..." onblur="saveYc('${encAttr(c.slug)}', null, '${nid}')" />
+      </td>
+    </tr>`;
+  });
+  html += `</tbody></table>`;
+  document.getElementById('ycWrap').innerHTML = html;
 }
 async function loadAccepted() {
   const st = document.getElementById('accFilter')?.value || '';
@@ -509,7 +647,7 @@ function renderAccepted() {
   document.getElementById('acceptedWrap').innerHTML = html;
 }
 async function refresh() {
-  await Promise.all([loadStatus(), loadJobs(), loadAccepted()]);
+  await Promise.all([loadStatus(), loadJobs(), loadAccepted(), loadYc()]);
 }
 
 function renderStatus() {
@@ -640,6 +778,9 @@ setInterval(() => {
   if (ACCEPTED?.is_syncing) {
     loadAccepted();
   }
+  if (YC?.is_syncing) {
+    loadYc();
+  }
 }, 3000);
 </script>
 </body>
@@ -717,6 +858,17 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
             with _SYNC_LOCK:
                 data["is_syncing"] = _IS_SYNCING_ACCEPTED
                 data["last_sync"] = dict(_LAST_SYNC_RESULT)
+            self._send_json(data)
+            return
+
+        if path == "/api/yc":
+            qs = urllib.parse.parse_qs(parsed.query)
+            st_filter = (qs.get("status") or [""])[0]
+            q = (qs.get("query") or [""])[0]
+            data = list_yc_companies(DB_PATH, status_filter=st_filter, query=q)
+            with _YC_LOCK:
+                data["is_syncing"] = _IS_SYNCING_YC
+                data["last_sync"] = dict(_LAST_YC_RESULT)
             self._send_json(data)
             return
 
@@ -827,6 +979,28 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
                     msg_status=body.get("msg_status"),
                     personalized_msg=body.get("personalized_msg"),
                     company=body.get("company"),
+                    notes=body.get("notes"),
+                    db_path=DB_PATH,
+                )
+                self._send_json({"ok": changed}, status=200 if changed else 404)
+            except ValueError as exc:
+                self._send_json({"ok": False, "message": str(exc)}, status=400)
+            return
+
+        if path == "/api/yc/sync":
+            ok, msg = _launch_yc_sync_bg()
+            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 409)
+            return
+
+        if path == "/api/yc/update":
+            slug = str(body.get("slug") or "").strip()
+            if not slug:
+                self._send_json({"ok": False, "message": "slug required"}, status=400)
+                return
+            try:
+                changed = update_yc_outreach(
+                    slug,
+                    outreach_status=body.get("outreach_status"),
                     notes=body.get("notes"),
                     db_path=DB_PATH,
                 )

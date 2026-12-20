@@ -72,7 +72,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "linkedin_hours": 24,
     "rate_pace_seconds": 4.2,
     "max_mega_boards": 500,
-    "enabled_sources": ["mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin"],
+    "enabled_sources": ["yc_startups", "mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin"],
 }
 
 # Strict title exclusions (matches Deepak's 0-4 YOE backend target)
@@ -273,7 +273,7 @@ def save_config(updates: dict[str, Any]) -> dict[str, Any]:
         if key in updates and updates[key] is not None:
             cfg[key] = int(updates[key])
     if "enabled_sources" in updates and isinstance(updates["enabled_sources"], list):
-        valid = [s for s in updates["enabled_sources"] if s in ("mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin", "indeed")]
+        valid = [s for s in updates["enabled_sources"] if s in ("yc_startups", "mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin", "indeed")]
         if valid:
             cfg["enabled_sources"] = valid
     cfg["tailor_threshold"] = max(5, min(int(cfg["tailor_threshold"]), 10))
@@ -455,7 +455,11 @@ def scan_sources(enabled_sources: list[str], linkedin_hours: int, logger: loggin
     for src in enabled_sources:
         t0 = time.monotonic()
         try:
-            if src == "mega_ats":
+            if src == "yc_startups":
+                from applypilot.multi_agent.yc_scanner import run_yc_india_scan
+                out = run_yc_india_scan(probe_ats=True, max_days=int(get_config().get("max_age_days") or 7))
+                found, new = int(out.get("found") or 0), int(out.get("new") or 0)
+            elif src == "mega_ats":
                 from applypilot.multi_agent.ats_mega_scanner import run_mega_ats_discovery
                 cfg = get_config()
                 out = run_mega_ats_discovery(max_boards=int(cfg.get("max_mega_boards") or 220), workers=12, max_days=int(cfg.get("max_age_days") or 7))

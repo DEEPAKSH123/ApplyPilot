@@ -29,6 +29,7 @@ from applypilot.multi_agent import (
     orchestrator,
     simple_search,
     ui_server,
+    yc_scanner,
 )
 
 
@@ -427,6 +428,30 @@ class MultiAgentPipelineTests(unittest.TestCase):
         self.assertGreaterEqual(res["fit_score"], 7)
         self.assertEqual(len(res["warm_connections"]), 1)
         self.assertEqual(res["warm_connections"][0]["person_name"], "Nitish K")
+
+    def test_yc_scanner_filters_meesho_sorts_batches_and_preserves_notes(self) -> None:
+        self.assertFalse(yc_scanner.is_india_yc_company({"name": "Meesho", "all_locations": "Bengaluru, India"}))
+        self.assertTrue(yc_scanner.is_india_yc_company({"name": "Cardboard", "all_locations": "Bengaluru, KA, India"}))
+        self.assertFalse(yc_scanner.is_india_yc_company({"name": "USCo", "all_locations": "San Francisco, CA, USA"}))
+        self.assertGreater(yc_scanner._parse_batch_sort("Winter 2026"), yc_scanner._parse_batch_sort("Summer 2025"))
+
+        sample_cos = [
+            {"slug": "cardboard", "name": "Cardboard", "batch": "Winter 2026", "all_locations": "Bengaluru, India", "one_liner": "AI video editor", "website": "https://cardboard.ai", "team_size": 12},
+            {"slug": "olderco", "name": "OlderCo", "batch": "Summer 2021", "all_locations": "Pune, India", "one_liner": "Fintech API", "website": "https://older.io", "team_size": 40},
+        ]
+        conn = yc_scanner.get_db_conn(self.db_path)
+        yc_scanner.save_yc_companies(conn, sample_cos, {})
+        yc_scanner.update_yc_outreach("cardboard", outreach_status="emailed", notes="founder@cardboard.ai", db_path=self.db_path)
+        # Re-sync must preserve status & notes
+        yc_scanner.save_yc_companies(conn, sample_cos, {})
+        conn.close()
+
+        listing = yc_scanner.list_yc_companies(self.db_path)
+        self.assertEqual(listing["summary"]["total"], 2)
+        self.assertEqual(listing["items"][0]["name"], "Cardboard")
+        self.assertEqual(listing["items"][0]["outreach_status"], "emailed")
+        self.assertEqual(listing["items"][0]["notes"], "founder@cardboard.ai")
+        self.assertIn("Meesho", listing["items"][0]["cold_email_body"])
 
     def test_ui_server_endpoints(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.AutoJobsUIHandler)
