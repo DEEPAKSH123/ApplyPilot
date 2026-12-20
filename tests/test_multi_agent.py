@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from applypilot.multi_agent import (
+    accepted_followup,
     agent_analytics,
     agent_applier,
     agent_crafter,
@@ -342,6 +343,41 @@ class MultiAgentPipelineTests(unittest.TestCase):
         applied_listing = auto_pipeline.list_pipeline_jobs(self.db_path, view="applied", threshold=7)
         applied_ids = {j["rowid"] for j in applied_listing["jobs"]}
         self.assertIn(first_id, applied_ids)
+
+    def test_accepted_followup_24d_matching_and_preserve_edits(self) -> None:
+        self.assertEqual(accepted_followup.parse_connected_days_ago("Connected today"), 0)
+        self.assertEqual(accepted_followup.parse_connected_days_ago("Connected 5 days ago"), 5)
+        self.assertEqual(accepted_followup.parse_connected_days_ago("Connected 3 weeks ago"), 21)
+        self.assertEqual(accepted_followup.parse_connected_days_ago("Connected 2 months ago"), 60)
+        self.assertEqual(accepted_followup.extract_company_from_headline("SDE II @ AcmePay | Java | Kafka"), "AcmePay")
+        self.assertEqual(accepted_followup.extract_company_from_headline("Backend Engineer at Razorpay"), "Razorpay")
+        self.assertEqual(accepted_followup.extract_company_from_headline("Attended St. Francis College Bengaluru"), "")
+
+        conn = accepted_followup.get_conn(self.db_path)
+        raw = [
+            {"name": "Riya Sharma", "href": "https://www.linkedin.com/in/riya-s", "occupation": "SDE II @ AcmePay | Java", "connectedTime": "Connected 4 days ago"},
+            {"name": "Old Conn", "href": "https://www.linkedin.com/in/old-c", "occupation": "Engineer at Google", "connectedTime": "Connected 2 months ago"},
+            {"name": "Arjun K", "href": "https://www.linkedin.com/in/arjun-k", "occupation": "Backend Engineer at Stripe", "connectedTime": "Connected 2 weeks ago"},
+        ]
+        stats = accepted_followup.save_accepted_connections(conn, raw, max_days=24, use_llm=False)
+        self.assertEqual(stats["kept_within_days"], 2)
+        self.assertEqual(stats["matched_open_jobs"], 1)  # AcmePay matches jobs row
+
+        # User edits message & marks DM Sent -> re-sync MUST preserve both!
+        accepted_followup.update_accepted_followup(
+            "https://www.linkedin.com/in/riya-s",
+            msg_status="sent",
+            personalized_msg="Custom edited message to Riya",
+            db_path=self.db_path,
+        )
+        accepted_followup.save_accepted_connections(conn, raw, max_days=24, use_llm=False)
+        listing = accepted_followup.list_accepted_connections(self.db_path, max_days=24)
+        self.assertEqual(listing["summary"]["total"], 2)
+        riya = next(x for x in listing["items"] if x["person_name"] == "Riya Sharma")
+        self.assertEqual(riya["msg_status"], "sent")
+        self.assertEqual(riya["personalized_msg"], "Custom edited message to Riya")
+        self.assertEqual(riya["matched_job_title"], "Backend Engineer (Java/Go)")
+        conn.close()
 
     def test_ui_server_endpoints(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.AutoJobsUIHandler)

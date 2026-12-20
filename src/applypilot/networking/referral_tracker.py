@@ -444,34 +444,31 @@ def sync_accepted_connections_from_linkedin(max_check: int = 50, headless: bool 
                     trigger_linkedin_circuit_breaker(f"sync_accepted_connections: {ch_reason}", trigger_url=page.url)
                     context.close()
                     return {"status": "error", "message": ch_reason, "matched_count": 0, "connections_scraped": 0}
-                context.close()
-                return {"status": "error", "message": "LinkedIn authentication expired. Please run applypilot linkedin-login.", "matched_count": 0}
 
-            # Extract recent connections list from page
-            extracted = page.evaluate("""() => {
-                const results = [];
-                // Find connection card items
-                const cards = document.querySelectorAll('li.mn-connection-card, div.mn-connection-card');
-                for (const card of cards) {
-                    const nameEl = card.querySelector('.mn-connection-card__name, span.mn-connection-card__name');
-                    const linkEl = card.querySelector('a.mn-connection-card__link, a[href*="/in/"]');
-                    const occupEl = card.querySelector('.mn-connection-card__occupation, div.mn-connection-card__occupation');
-                    const timeEl = card.querySelector('time, span.time-badge');
-                    
-                    const name = nameEl ? nameEl.innerText.trim() : (linkEl ? linkEl.innerText.trim() : '');
-                    const href = linkEl ? linkEl.href.split('?')[0].replace(/\\/+$/, '') : '';
-                    const occupation = occupEl ? occupEl.innerText.trim() : '';
-                    const connectedTime = timeEl ? timeEl.innerText.trim() : '';
+                # Extract recent connections list from page
+                extracted = page.evaluate("""() => {
+                    const results = [];
+                    const cards = document.querySelectorAll('li.mn-connection-card, div.mn-connection-card');
+                    for (const card of cards) {
+                        const nameEl = card.querySelector('.mn-connection-card__name, span.mn-connection-card__name');
+                        const linkEl = card.querySelector('a.mn-connection-card__link, a[href*="/in/"]');
+                        const occupEl = card.querySelector('.mn-connection-card__occupation, div.mn-connection-card__occupation');
+                        const timeEl = card.querySelector('time, span.time-badge');
 
-                    if (name || href) {
-                        results.push({ name, href, occupation, connectedTime });
+                        const name = nameEl ? nameEl.innerText.trim() : (linkEl ? linkEl.innerText.trim() : '');
+                        const href = linkEl ? linkEl.href.split('?')[0].replace(/\\/+$/, '') : '';
+                        const occupation = occupEl ? occupEl.innerText.trim() : '';
+                        const connectedTime = timeEl ? timeEl.innerText.trim() : '';
+
+                        if (name || href) {
+                            results.push({ name, href, occupation, connectedTime });
+                        }
                     }
-                }
-                return results;
-            }""")
+                    return results;
+                }""")
 
-            recent_connections = extracted or []
-            context.close()
+                recent_connections = extracted or []
+                context.close()
     except Exception as e:
         log.error("Error during LinkedIn connections sync: %s", e)
         return {"status": "error", "message": str(e), "matched_count": 0}

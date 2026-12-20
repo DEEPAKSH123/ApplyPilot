@@ -26,6 +26,12 @@ from pathlib import Path
 from typing import Any
 
 from applypilot.config import APP_DIR, DB_PATH, load_env
+from applypilot.multi_agent.accepted_followup import (
+    DEFAULT_LOOKBACK_DAYS,
+    list_accepted_connections,
+    sync_accepted_last_days,
+    update_accepted_followup,
+)
 from applypilot.multi_agent.auto_pipeline import (
     AUTO_LOG_FILE,
     AUTO_STATUS_FILE,
@@ -44,6 +50,9 @@ load_env()
 _RUN_LOCK = threading.Lock()
 _IS_RUNNING = False
 _LAST_TAILOR_MSG = ""
+_SYNC_LOCK = threading.Lock()
+_IS_SYNCING_ACCEPTED = False
+_LAST_SYNC_RESULT: dict[str, Any] = {}
 
 
 def _read_log_tail(max_lines: int = 45) -> str:
@@ -109,6 +118,27 @@ def _launch_single_tailor_bg(rowid: int) -> tuple[bool, str]:
     return True, f"Tailoring resume PDF for job #{rowid} in background..."
 
 
+def _launch_accepted_sync_bg(max_days: int = DEFAULT_LOOKBACK_DAYS) -> tuple[bool, str]:
+    global _IS_SYNCING_ACCEPTED, _LAST_SYNC_RESULT
+    with _SYNC_LOCK:
+        if _IS_SYNCING_ACCEPTED:
+            return False, "LinkedIn accepted sync is already running."
+        _IS_SYNCING_ACCEPTED = True
+
+    def _runner() -> None:
+        global _IS_SYNCING_ACCEPTED, _LAST_SYNC_RESULT
+        try:
+            _LAST_SYNC_RESULT = sync_accepted_last_days(max_days=max_days, headless=True, use_llm=False)
+        except Exception as exc:
+            _LAST_SYNC_RESULT = {"status": "error", "message": str(exc)}
+        finally:
+            with _SYNC_LOCK:
+                _IS_SYNCING_ACCEPTED = False
+
+    threading.Thread(target=_runner, daemon=True, name="accepted-sync-bg").start()
+    return True, f"Syncing LinkedIn connections accepted in the last {max_days} days..."
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -163,6 +193,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="sub" id="statusLine">Loading...</div>
   </div>
   <div class="row">
+    <button class="btn small primary" id="tabJobs" onclick="switchTab('jobs')">Jobs</button>
+    <button class="btn small" id="tabAccepted" onclick="switchTab('accepted')">Accepted (24d)</button>
     <label class="sub">Auto-tailor &ge;</label>
     <select id="selThreshold" onchange="saveThreshold()">
       <option value="7">7 / 10</option>
@@ -177,7 +209,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <section class="kpis" id="kpiRow"></section>
   <section class="card" id="statusCard" style="display:none;"></section>
 
-  <section class="card">
+  <section class="card" id="jobsSection">
     <div class="row" style="justify-content:space-between;margin-bottom:10px;">
       <div class="row" id="filterPills">
         <button class="btn small primary" data-view="all" onclick="setView('all')">All Recent</button>
@@ -190,11 +222,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="table-wrap" id="jobsWrap"></div>
   </section>
+
+  <section class="card" id="acceptedSection" style="display:none;">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <div>
+        <strong>LinkedIn Connections Accepted (Last 24 Days)</strong>
+        <div class="sub" id="accStatusLine">Sync to check who accepted, see their company &amp; open roles, and copy a personalized message.</div>
+      </div>
+      <div class="row">
+        <select id="accFilter" onchange="loadAccepted()">
+          <option value="">All (24d)</option>
+          <option value="pending">Pending DM</option>
+          <option value="sent">DM Sent</option>
+          <option value="replied">Replied</option>
+          <option value="referred">Referred</option>
+        </select>
+        <button class="btn primary small" id="btnSyncAcc" onclick="syncAcceptedNow()">Sync Last 24d</button>
+      </div>
+    </div>
+    <div class="table-wrap" id="acceptedWrap"></div>
+  </section>
 </main>
 <div class="toast" id="toast"></div>
 <script>
 let STATE = null;
 let JOBS = null;
+let ACCEPTED = null;
+let TAB = 'jobs';
 let VIEW = 'all';
 let SHOW_LOG = false;
 let _deb = null;
@@ -292,8 +346,109 @@ async function loadJobs() {
   const res = await api('/api/jobs?' + params.toString());
   if (res.ok) { JOBS = res.data; renderJobs(); }
 }
+function switchTab(tab) {
+  TAB = tab;
+  document.getElementById('tabJobs').classList.toggle('primary', tab === 'jobs');
+  document.getElementById('tabAccepted').classList.toggle('primary', tab === 'accepted');
+  document.getElementById('jobsSection').style.display = tab === 'jobs' ? 'block' : 'none';
+  document.getElementById('acceptedSection').style.display = tab === 'accepted' ? 'block' : 'none';
+  if (tab === 'accepted') loadAccepted();
+}
+async function loadAccepted() {
+  const st = document.getElementById('accFilter')?.value || '';
+  const res = await api('/api/accepted?days=24&status=' + encodeURIComponent(st));
+  if (res.ok) { ACCEPTED = res.data; renderAccepted(); }
+}
+async function syncAcceptedNow() {
+  const res = await api('/api/accepted/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ max_days: 24 }) });
+  toast(res.data.message || 'Syncing...', !res.ok);
+  await loadAccepted();
+}
+async function saveAccepted(profileUrl, statusVal, msgId, compId) {
+  const msg = msgId ? (document.getElementById(msgId)?.value ?? null) : null;
+  const comp = compId ? (document.getElementById(compId)?.value ?? null) : null;
+  const res = await api('/api/accepted/update', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ profile_url: profileUrl, msg_status: statusVal, personalized_msg: msg, company: comp })
+  });
+  toast(res.ok ? 'Saved' : 'Save failed', !res.ok);
+  if (res.ok && statusVal) loadAccepted();
+}
+async function copyFromEl(elId) {
+  try {
+    const val = document.getElementById(elId)?.value || '';
+    await navigator.clipboard.writeText(val);
+    toast('Personalized message copied');
+  } catch (e) {
+    toast('Clipboard blocked', true);
+  }
+}
+function renderAccepted() {
+  const data = ACCEPTED || {};
+  const sum = data.summary || {};
+  const items = data.items || [];
+  const btn = document.getElementById('btnSyncAcc');
+  btn.disabled = Boolean(data.is_syncing);
+  btn.textContent = data.is_syncing ? 'Syncing...' : 'Sync Last 24d';
+  const lastRes = data.last_sync || {};
+  const lastText = lastRes.status === 'error'
+    ? `Last sync error: ${lastRes.message || 'failed'}`
+    : (lastRes.status === 'ok'
+        ? `Synced ${lastRes.scraped ?? 0} profiles → ${lastRes.kept_within_days ?? 0} accepted in last 24d (${lastRes.matched_open_jobs ?? 0} matched to open jobs)`
+        : 'Click Sync Last 24d to pull accepted LinkedIn connections.');
+  document.getElementById('accStatusLine').textContent = `${lastText} • Total: ${sum.total || 0} | Pending: ${sum.pending || 0} | Sent: ${sum.sent || 0} | Replied/Ref: ${sum.positive || 0}`;
+  document.getElementById('tabAccepted').textContent = `Accepted (24d: ${sum.pending || 0})`;
+
+  if (!items.length) {
+    document.getElementById('acceptedWrap').innerHTML = `<div class="sub" style="padding:14px 0;">No accepted connections recorded for the last 24 days yet. Click <b>Sync Last 24d</b>.</div>`;
+    return;
+  }
+  let html = `<table><thead><tr>
+    <th style="min-width:210px;">Person &amp; Company</th>
+    <th style="min-width:190px;">Open Role in DB</th>
+    <th style="min-width:340px;">Personalized Message (editable)</th>
+    <th style="min-width:130px;">Status</th>
+  </tr></thead><tbody>`;
+  items.forEach((it, idx) => {
+    const mid = `amsg_${idx}`;
+    const cid = `acomp_${idx}`;
+    const encUrl = encAttr(it.profile_url);
+    const jobCell = it.matched_job_rowid
+      ? `<a href="${esc(it.matched_job_url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(it.matched_job_title)}</strong></a>
+         <div class="sub">${it.matched_fit_score ? esc(it.matched_fit_score) + '/10' : ''}</div>
+         ${it.has_tailored_pdf ? `<a class="btn small" style="margin-top:4px;" href="/api/resume/${esc(it.matched_job_rowid)}" target="_blank" rel="noopener noreferrer">Open PDF</a>` : ''}`
+      : `<span class="sub">No open role in DB yet (general intro ready)</span>`;
+    html += `<tr>
+      <td>
+        <a href="${esc(it.profile_url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(it.person_name)}</strong></a>
+        <div class="sub">${esc(it.connected_label || (it.days_ago != null ? it.days_ago + 'd ago' : ''))}</div>
+        <div class="sub" style="margin-top:3px;">${esc(it.headline || '')}</div>
+        <input class="contact" style="width:175px;" id="${cid}" value="${esc(it.company || '')}" placeholder="Company..." onblur="saveAccepted(decodeURIComponent('${encUrl}'), null, '${mid}', '${cid}')" />
+      </td>
+      <td>${jobCell}</td>
+      <td>
+        <textarea id="${mid}" style="width:100%;min-height:76px;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px;" onblur="saveAccepted(decodeURIComponent('${encUrl}'), null, '${mid}', '${cid}')">${esc(it.personalized_msg || '')}</textarea>
+        <div class="row" style="margin-top:5px;">
+          <button class="btn small primary" onclick="copyFromEl('${mid}')">Copy Msg</button>
+          <a class="btn small" href="${esc(it.profile_url)}" target="_blank" rel="noopener noreferrer">Open Profile</a>
+        </div>
+      </td>
+      <td>
+        <select onchange="saveAccepted(decodeURIComponent('${encUrl}'), this.value, '${mid}', '${cid}')">
+          <option value="pending" ${it.msg_status==='pending'?'selected':''}>Pending</option>
+          <option value="sent" ${it.msg_status==='sent'?'selected':''}>DM Sent</option>
+          <option value="replied" ${it.msg_status==='replied'?'selected':''}>Replied</option>
+          <option value="referred" ${it.msg_status==='referred'?'selected':''}>Referred</option>
+          <option value="skipped" ${it.msg_status==='skipped'?'selected':''}>Skipped</option>
+        </select>
+      </td>
+    </tr>`;
+  });
+  html += `</tbody></table>`;
+  document.getElementById('acceptedWrap').innerHTML = html;
+}
 async function refresh() {
-  await Promise.all([loadStatus(), loadJobs()]);
+  await Promise.all([loadStatus(), loadJobs(), loadAccepted()]);
 }
 
 function renderStatus() {
@@ -421,6 +576,9 @@ setInterval(() => {
       if (!STATE?.is_running) loadJobs();
     });
   }
+  if (ACCEPTED?.is_syncing) {
+    loadAccepted();
+  }
 }, 3000);
 </script>
 </body>
@@ -488,6 +646,17 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
             limit = int((qs.get("limit") or ["100"])[0])
             thr = int(get_config()["tailor_threshold"])
             self._send_json(list_pipeline_jobs(DB_PATH, view=view, query=query, limit=limit, threshold=thr))
+            return
+
+        if path == "/api/accepted":
+            qs = urllib.parse.parse_qs(parsed.query)
+            days = int((qs.get("days") or [str(DEFAULT_LOOKBACK_DAYS)])[0])
+            st_filter = (qs.get("status") or [""])[0]
+            data = list_accepted_connections(DB_PATH, max_days=days, status_filter=st_filter)
+            with _SYNC_LOCK:
+                data["is_syncing"] = _IS_SYNCING_ACCEPTED
+                data["last_sync"] = dict(_LAST_SYNC_RESULT)
+            self._send_json(data)
             return
 
         m_res = re.match(r"^/api/resume/(\d+)$", path)
@@ -569,6 +738,31 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
         if m_tailor:
             ok, msg = _launch_single_tailor_bg(int(m_tailor.group(1)))
             self._send_json({"ok": ok, "message": msg})
+            return
+
+        if path == "/api/accepted/sync":
+            max_days = max(1, min(int(body.get("max_days") or DEFAULT_LOOKBACK_DAYS), 90))
+            ok, msg = _launch_accepted_sync_bg(max_days=max_days)
+            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 409)
+            return
+
+        if path == "/api/accepted/update":
+            prof_url = str(body.get("profile_url") or "").strip()
+            if not prof_url:
+                self._send_json({"ok": False, "message": "profile_url required"}, status=400)
+                return
+            try:
+                changed = update_accepted_followup(
+                    prof_url,
+                    msg_status=body.get("msg_status"),
+                    personalized_msg=body.get("personalized_msg"),
+                    company=body.get("company"),
+                    notes=body.get("notes"),
+                    db_path=DB_PATH,
+                )
+                self._send_json({"ok": changed}, status=200 if changed else 404)
+            except ValueError as exc:
+                self._send_json({"ok": False, "message": str(exc)}, status=400)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
