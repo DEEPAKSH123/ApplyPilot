@@ -89,50 +89,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <body>
 <header>
   <div>
-    <h1>ApplyPilot — Simple 5-Step Job Helper</h1>
-    <div class="sub" id="statusLine">Loading Step 1 status...</div>
+    <h1>ApplyPilot — Recent Jobs (Last 7 Days)</h1>
+    <div class="sub" id="statusLine">Loading recent jobs...</div>
   </div>
   <div class="row" style="margin:0;">
     <button class="btn" onclick="refresh()">Refresh</button>
   </div>
 </header>
 <main>
-  <!-- 5-Step Roadmap (no extra clutter!) -->
-  <section class="steps">
-    <div class="step active">
-      <div class="k">Step 1 &bull; Live</div>
-      <div class="t">Job Search</div>
-      <div class="sub">Auto on open + manual button</div>
-    </div>
-    <div class="step">
-      <div class="k">Step 2 &bull; Next</div>
-      <div class="t">JD Reader &amp; Fit (/10)</div>
-      <div class="sub">Read JD, Good/Not fit + reason</div>
-    </div>
-    <div class="step">
-      <div class="k">Step 3 &bull; Next</div>
-      <div class="t">Auto-Tailor Resume</div>
-      <div class="sub">When score &ge; 7 or 8</div>
-    </div>
-    <div class="step">
-      <div class="k">Step 4 &bull; Next</div>
-      <div class="t">Job Link &amp; Apply</div>
-      <div class="sub">Click link &amp; track applied</div>
-    </div>
-    <div class="step">
-      <div class="k">Step 5 &bull; Next</div>
-      <div class="t">Referrals &amp; Message</div>
-      <div class="sub">LinkedIn &amp; referral tracking</div>
-    </div>
-  </section>
-
-  <!-- STEP 1: Search Card -->
+  <!-- Background Search Status & Controls -->
   <section class="card" id="searchCard"></section>
 
   <!-- Clean Jobs Table -->
   <section class="card">
     <h2>
-      <span id="jobsHeading">Found Jobs</span>
+      <span id="jobsHeading">Recent Jobs (Last 7 Days)</span>
       <span class="row" style="margin:0;">
         <input type="text" id="filterQuery" placeholder="Filter title, company, city..." oninput="debouncedLoadJobs()" />
         <select id="filterSource" onchange="loadJobs()">
@@ -147,6 +118,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <option value="kadegree">KaDegree</option>
         </select>
         <label class="chk"><input type="checkbox" id="filterJd" onchange="loadJobs()" /> With JD only</label>
+        <label class="chk"><input type="checkbox" id="filterApplied" onchange="loadJobs()" /> Show applied</label>
       </span>
     </h2>
     <div class="table-wrap" id="jobsTableWrap"></div>
@@ -201,7 +173,8 @@ async function loadJobs() {
   const q = document.getElementById('filterQuery')?.value || '';
   const src = document.getElementById('filterSource')?.value || '';
   const onlyJd = document.getElementById('filterJd')?.checked ? '1' : '0';
-  const params = new URLSearchParams({ limit: '80', query: q, source: src, only_with_jd: onlyJd });
+  const showApplied = document.getElementById('filterApplied')?.checked ? '1' : '0';
+  const params = new URLSearchParams({ limit: '80', query: q, source: src, only_with_jd: onlyJd, include_applied: showApplied });
   const res = await api('/api/jobs?' + params.toString());
   if (res.ok) {
     JOBS_DATA = res.data;
@@ -274,7 +247,7 @@ function renderSearchCard() {
 
   document.getElementById('searchCard').innerHTML = `
     <h2>
-      <span>Step 1 — Automatic &amp; Manual Job Search</span>
+      <span>Background Job Scan</span>
       <span class="badge ${s.is_running ? 'b-running' : (s.finished_at ? 'b-ok' : 'b-idle')}">
         ${s.is_running ? 'Searching...' : (s.finished_at ? `+${esc(s.total_new || 0)} new / ${esc(s.total_found || 0)} found` : 'Ready')}
       </span>
@@ -317,10 +290,10 @@ function renderJobs() {
     <th>Role &amp; Company</th>
     <th>Source / Found</th>
     <th>JD Text</th>
-    <th>Fit /10 <span class="sub">(Step 2)</span></th>
-    <th>Resume <span class="sub">(Step 3)</span></th>
-    <th>Apply <span class="sub">(Step 4)</span></th>
-    <th>Referral <span class="sub">(Step 5)</span></th>
+    <th>Fit /10</th>
+    <th>Resume</th>
+    <th>Apply</th>
+    <th>Referral</th>
   </tr></thead><tbody>`;
 
   for (const j of jobs) {
@@ -430,6 +403,7 @@ class SimpleJobHelperHandler(BaseHTTPRequestHandler):
             source = (qs.get("source") or [""])[0]
             query = (qs.get("query") or [""])[0]
             only_with_jd = (qs.get("only_with_jd") or ["0"])[0] == "1"
+            include_applied = (qs.get("include_applied") or ["0"])[0] == "1"
             self._send_json(
                 list_recent_jobs(
                     DB_PATH,
@@ -437,6 +411,7 @@ class SimpleJobHelperHandler(BaseHTTPRequestHandler):
                     source=source,
                     query=query,
                     only_with_jd=only_with_jd,
+                    include_applied=include_applied,
                 )
             )
             return

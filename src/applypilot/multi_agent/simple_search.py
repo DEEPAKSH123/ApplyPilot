@@ -282,8 +282,13 @@ def list_recent_jobs(
     source: str = "",
     query: str = "",
     only_with_jd: bool = False,
+    include_applied: bool = False,
+    max_age_days: int = 7,
 ) -> dict[str, Any]:
-    """Return clean discovered jobs from `applypilot.db` for the simple 5-step table."""
+    """Return clean discovered jobs (default: last 7 days, unapplied) from `applypilot.db`."""
+    from datetime import timedelta
+
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
     conn = get_lifecycle_connection(db_path or DB_PATH)
     try:
         has_jobs = conn.execute(
@@ -295,10 +300,10 @@ def list_recent_jobs(
         summary_row = conn.execute(
             """
             SELECT
-                COUNT(*) AS total_jobs,
-                SUM(CASE WHEN length(trim(COALESCE(full_description, description, ''))) >= 120 THEN 1 ELSE 0 END) AS with_jd,
-                SUM(CASE WHEN fit_score IS NOT NULL AND fit_score > 0 THEN 1 ELSE 0 END) AS rated,
-                SUM(CASE WHEN tailored_resume_path IS NOT NULL AND length(trim(tailored_resume_path)) > 0 THEN 1 ELSE 0 END) AS tailored,
+                SUM(CASE WHEN lower(COALESCE(apply_status, '')) != 'applied' AND length(trim(COALESCE(applied_at, ''))) = 0 THEN 1 ELSE 0 END) AS total_jobs,
+                SUM(CASE WHEN length(trim(COALESCE(full_description, description, ''))) >= 120 AND lower(COALESCE(apply_status, '')) != 'applied' AND length(trim(COALESCE(applied_at, ''))) = 0 THEN 1 ELSE 0 END) AS with_jd,
+                SUM(CASE WHEN fit_score IS NOT NULL AND fit_score > 0 AND lower(COALESCE(apply_status, '')) != 'applied' AND length(trim(COALESCE(applied_at, ''))) = 0 THEN 1 ELSE 0 END) AS rated,
+                SUM(CASE WHEN tailored_resume_path IS NOT NULL AND length(trim(tailored_resume_path)) > 0 AND lower(COALESCE(apply_status, '')) != 'applied' AND length(trim(COALESCE(applied_at, ''))) = 0 THEN 1 ELSE 0 END) AS tailored,
                 SUM(CASE WHEN lower(COALESCE(apply_status, '')) = 'applied' OR length(trim(COALESCE(applied_at, ''))) > 0 THEN 1 ELSE 0 END) AS applied
             FROM jobs
             """
@@ -309,6 +314,11 @@ def list_recent_jobs(
             "lower(COALESCE(apply_status, '')) NOT IN ('ignored', 'no_url')",
         ]
         params: list[Any] = []
+        if not include_applied:
+            clauses.append("lower(COALESCE(apply_status, '')) != 'applied'")
+            clauses.append("length(trim(COALESCE(applied_at, ''))) = 0")
+            clauses.append("COALESCE(date_posted, discovered_at, '') >= ?")
+            params.append(cutoff_iso[:10])
         if source.strip():
             clauses.append("lower(COALESCE(strategy, '')) LIKE ?")
             params.append(f"%{source.strip().lower()}%")

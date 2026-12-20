@@ -288,7 +288,7 @@ class MultiAgentPipelineTests(unittest.TestCase):
         try:
             with patch.object(ui_server, "DB_PATH", self.db_path):
                 html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
-                self.assertIn("Simple 5-Step Job Helper", html)
+                self.assertIn("ApplyPilot — Recent Jobs (Last 7 Days)", html)
                 self.assertNotIn("window.open(", html)
 
                 jobs_resp = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs?limit=20").read().decode("utf-8"))
