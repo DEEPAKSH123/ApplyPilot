@@ -169,11 +169,23 @@ def setup_proxy(proxy_str: str | None) -> None:
     log.info("Proxy configured: %s:%s", parts[0], parts[1])
 
 
-def _urlopen(req, timeout=30):
-    """Open a URL using the configured opener (with or without proxy)."""
-    if _opener:
-        return _opener.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+def _urlopen(req, timeout=30, max_retries: int = 3):
+    """Open a URL using the configured opener with polite 429 exponential backoff."""
+    delay = 2.5
+    for attempt in range(1, max_retries + 1):
+        try:
+            if _opener:
+                return _opener.open(req, timeout=timeout)
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < max_retries:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                wait_s = min(float(retry_after) if (retry_after and retry_after.isdigit()) else delay, 20.0)
+                log.warning("Workday HTTP 429 on %s (attempt %d/%d); backing off %.1fs...", req.full_url, attempt, max_retries, wait_s)
+                time.sleep(wait_s)
+                delay *= 2.0
+                continue
+            raise
 
 
 # -- Workday API -------------------------------------------------------------
@@ -540,9 +552,11 @@ def scrape_employers(
                     log.info("[%s] Progress: %d/%d employers (%d new, %d dupes, %d errors) [%.0fs]",
                              search_text, completed, len(valid_keys), total_new, total_existing, errors, elapsed)
     else:
-        # Sequential mode (default)
+        # Sequential mode (default) with 1.5s polite pacing to prevent HTTP 429
         completed = 0
-        for key in valid_keys:
+        for idx, key in enumerate(valid_keys):
+            if idx > 0:
+                time.sleep(1.5)
             result = _process_one(
                 key, employers, search_text,
                 location_filter, accept_locs, reject_locs, max_days_old, exclude_titles,
@@ -568,7 +582,7 @@ def scrape_employers(
 
 # -- Public entry point ------------------------------------------------------
 
-def run_workday_discovery(employers: dict | None = None, workers: int = 4) -> dict:
+def run_workday_discovery(employers: dict | None = None, workers: int = 1) -> dict:
     """Main entry point for Workday-based corporate job discovery.
 
     Loads employer registry from config/employers.yaml (or uses the provided

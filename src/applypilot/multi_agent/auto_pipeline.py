@@ -71,7 +71,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_rate_per_run": 25,
     "linkedin_hours": 24,
     "rate_pace_seconds": 4.2,
-    "max_mega_boards": 220,
+    "max_mega_boards": 500,
     "enabled_sources": ["mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin"],
 }
 
