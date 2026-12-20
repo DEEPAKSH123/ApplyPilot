@@ -482,6 +482,35 @@ class MultiAgentPipelineTests(unittest.TestCase):
             self.assertIn(r"\textbf{95\%}", out)
             self.assertIn("RV College of Engineering", out)
 
+    def test_tailor_page_helpers_and_guards(self) -> None:
+        from applypilot.multi_agent import resume_tailor_page
+        from applypilot.scoring import jit_tailor
+
+        t, c = resume_tailor_page._heuristic_meta_from_jd("Company: Razorpay\nRole: Backend Engineer - Payments\nBuild Go services.")
+        self.assertEqual(c, "Razorpay")
+        self.assertEqual(t, "Backend Engineer - Payments")
+
+        # Empty input -> clean error
+        err = resume_tailor_page.generate_tailored_from_input(url="", pasted_jd="", use_llm=False)
+        self.assertEqual(err["status"], "error")
+
+        # Blocked URL without JD -> needs_jd
+        with patch.object(
+            resume_tailor_page,
+            "_fetch_structured_meta",
+            return_value={"title": "SWE", "company": "Stripe", "location": "India", "full_description": ""},
+        ):
+            blocked = resume_tailor_page.generate_tailored_from_input(url="https://stripe.com/careers/1", use_llm=False)
+        self.assertEqual(blocked["status"], "needs_jd")
+        self.assertEqual(blocked["company"], "Stripe")
+
+        # Invalid edited .tex -> rejected safely
+        bad_tex = jit_tailor.recompile_custom_tex("hello world", "TestCo", "SWE")
+        self.assertEqual(bad_tex["status"], "error")
+
+        # Path traversal attempt on load_saved_tailored -> rejected
+        self.assertEqual(resume_tailor_page.load_saved_tailored("../../secret")["status"], "error")
+
     def test_ui_server_endpoints(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.AutoJobsUIHandler)
         port = server.server_address[1]
@@ -489,7 +518,21 @@ class MultiAgentPipelineTests(unittest.TestCase):
         thread.start()
         try:
             with patch.object(ui_server, "DB_PATH", self.db_path):
-                html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
+                tailor_html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
+                self.assertIn("Tailored Resume Builder", tailor_html)
+                self.assertIn("Copy PDF Path", tailor_html)
+                self.assertIn("Edit .tex Text", tailor_html)
+                self.assertNotIn("window.open(", tailor_html)
+
+                recent = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tailor/recent").read().decode("utf-8"))
+                self.assertIn("items", recent)
+
+                # Reject non-PDF query safely
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tailor/pdf?name=resume.tex")
+                self.assertEqual(ctx_err.exception.code, 400)
+
+                html = urllib.request.urlopen(f"http://127.0.0.1:{port}/queue").read().decode("utf-8")
                 self.assertIn("ApplyPilot — Today's Queue", html)
                 self.assertIn("Applied &amp; Tracked", html)
                 self.assertIn("LinkedIn Accepted (Last 24 Days)", html)

@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from applypilot.config import APP_DIR, DB_PATH, load_env
+from applypilot.config import APP_DIR, DB_PATH, TAILORED_DIR, load_env
 from applypilot.multi_agent.accepted_followup import (
     DEFAULT_LOOKBACK_DAYS,
     list_accepted_connections,
@@ -45,6 +45,12 @@ from applypilot.multi_agent.auto_pipeline import (
 )
 from applypilot.multi_agent.contracts import load_json_safe
 from applypilot.multi_agent.link_checker import check_job_link
+from applypilot.multi_agent.resume_tailor_page import (
+    TAILOR_HTML_PAGE,
+    generate_tailored_from_input,
+    load_saved_tailored,
+)
+from applypilot.scoring.jit_tailor import list_recent_tailored, recompile_custom_tex
 from applypilot.multi_agent.yc_scanner import (
     list_yc_companies,
     run_yc_india_scan,
@@ -232,6 +238,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <option value="7">7 / 10</option>
       <option value="8">8 / 10</option>
     </select>
+    <a class="btn" href="/">&larr; Tailor PDF</a>
     <button class="btn primary" id="btnRun" onclick="runNow()">Run Now</button>
     <button class="btn" onclick="toggleLog()">Log</button>
     <button class="btn" onclick="refresh()">Refresh</button>
@@ -851,7 +858,17 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/tailor"):
+            body = TAILOR_HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/queue":
             body = HTML_PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -859,6 +876,42 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if path == "/api/tailor/recent":
+            self._send_json({"items": list_recent_tailored(limit=15)})
+            return
+
+        if path == "/api/tailor/load":
+            qs = urllib.parse.parse_qs(parsed.query)
+            prefix = (qs.get("prefix") or [""])[0]
+            res = load_saved_tailored(prefix)
+            self._send_json(res, status=200 if res.get("status") == "ok" else 404)
+            return
+
+        if path == "/api/tailor/pdf":
+            qs = urllib.parse.parse_qs(parsed.query)
+            name = Path((qs.get("name") or [""])[0]).name
+            if not name.lower().endswith(".pdf"):
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            candidate = (TAILORED_DIR / name).resolve()
+            try:
+                candidate.relative_to(TAILORED_DIR.resolve())
+            except ValueError:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            if not candidate.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            payload = candidate.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Disposition", f'inline; filename="{candidate.name}"')
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
             return
 
         if path == "/api/status":
@@ -944,6 +997,29 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         body = self._read_json_body()
+
+        if path == "/api/tailor/generate":
+            res = generate_tailored_from_input(
+                url=str(body.get("url") or ""),
+                pasted_jd=str(body.get("pasted_jd") or ""),
+                company=str(body.get("company") or ""),
+                title=str(body.get("title") or ""),
+                use_llm=bool(body.get("use_llm", True)),
+            )
+            code = 200 if res.get("status") in ("ok", "needs_jd") else 400
+            self._send_json(res, status=code)
+            return
+
+        if path == "/api/tailor/recompile":
+            res = recompile_custom_tex(
+                tex_content=str(body.get("tex_content") or ""),
+                company=str(body.get("company") or ""),
+                title=str(body.get("title") or ""),
+                prefix=str(body.get("prefix") or ""),
+                auto_tighten=bool(body.get("auto_tighten", False)),
+            )
+            self._send_json(res, status=200 if res.get("status") == "ok" else 400)
+            return
 
         if path == "/api/jobs/check_link":
             url = str(body.get("url") or "").strip()

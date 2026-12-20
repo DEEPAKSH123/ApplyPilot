@@ -16,6 +16,7 @@ Rules enforced (matching `tailored-resume-pdf` skill & user preference):
 
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import re
@@ -231,7 +232,85 @@ def _filter_allowed_skills(raw_line: str, category: str) -> str:
     return ", ".join(ordered)
 
 
-def _generate_minimal_edits(title: str, company: str, jd_text: str) -> _MinimalTexEdits:
+def _safe_slug(val: str, fallback: str, max_len: int = 32) -> str:
+    return re.sub(r"[^\w\-]+", "_", (val or "").strip()).strip("_")[:max_len] or fallback
+
+
+def _build_tex_diff(base_tex: str, tailored_tex: str) -> str:
+    lines = list(
+        difflib.unified_diff(
+            base_tex.splitlines(),
+            tailored_tex.splitlines(),
+            fromfile="data/resume.tex",
+            tofile="tailored.tex",
+            lineterm="",
+            n=1,
+        )
+    )
+    return "\n".join(lines)
+
+
+def _resolve_downloads_pdf(safe_company: str) -> str:
+    dl_target = DOWNLOADS_RESUME_ROOT / safe_company / "Deepak_S_H.pdf"
+    return str(dl_target) if dl_target.is_file() else ""
+
+
+def _compile_and_save_tex(
+    tex_content: str,
+    safe_company: str,
+    safe_role: str,
+    *,
+    prefix: str | None = None,
+    auto_tighten: bool = True,
+) -> dict[str, Any]:
+    """Compile LaTeX source into `TAILORED_DIR` and mirror single clean PDF into Downloads."""
+    clean_prefix = _safe_slug(prefix or f"{safe_company}_{safe_role}", "Company_Role", max_len=68)
+    TAILORED_DIR.mkdir(parents=True, exist_ok=True)
+    tex_path = TAILORED_DIR / f"{clean_prefix}.tex"
+
+    pages = 2
+    final_tex = tex_content
+    compiled_pdf: Path | None = None
+    levels = (1, 2) if auto_tighten else (0,)
+
+    for level in levels:
+        candidate_tex = tighten_tex_to_one_page(tex_content, level=level) if level > 0 else tex_content
+        tex_path.write_text(candidate_tex, encoding="utf-8")
+        compiled_pdf, pages = _compile_tex(tex_path, TAILORED_DIR)
+        final_tex = candidate_tex
+        if pages == 1:
+            break
+
+    if compiled_pdf is None or not compiled_pdf.is_file():
+        raise RuntimeError("PDF file missing after compile.")
+
+    # Save single clean copy to C:\Users\Admin\Downloads\resume\<Company>\Deepak_S_H.pdf
+    downloads_pdf_str = ""
+    try:
+        dl_dir = DOWNLOADS_RESUME_ROOT / safe_company
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        for old_pdf in dl_dir.glob("*.pdf"):
+            if old_pdf.name != "Deepak_S_H.pdf":
+                old_pdf.unlink(missing_ok=True)
+        dl_target = dl_dir / "Deepak_S_H.pdf"
+        shutil.copy2(compiled_pdf, dl_target)
+        downloads_pdf_str = str(dl_target)
+    except Exception as exc:
+        log.warning("Could not copy PDF to Downloads folder: %s", exc)
+
+    return {
+        "prefix": clean_prefix,
+        "pages": pages,
+        "tex_path": str(tex_path),
+        "pdf_path": str(compiled_pdf),
+        "rel_pdf": str(compiled_pdf.relative_to(APP_DIR)),
+        "downloads_pdf_path": downloads_pdf_str,
+        "pdf_url": f"/api/tailor/pdf?name={clean_prefix}.pdf",
+        "tex_content": final_tex,
+    }
+
+
+def _generate_minimal_edits(title: str, company: str, jd_text: str, *, use_llm: bool = True) -> _MinimalTexEdits:
     default_edits = _MinimalTexEdits(
         header_role_title=title or "Backend Software Engineer",
         profile_summary=(
@@ -248,7 +327,7 @@ def _generate_minimal_edits(title: str, company: str, jd_text: str) -> _MinimalT
         tools_and_concepts=", ".join(ALLOWED_SKILL_TOKENS["tools_and_concepts"]),
     )
 
-    if not jd_text or len(jd_text.strip()) < 40:
+    if not use_llm or not jd_text or len(jd_text.strip()) < 40:
         return default_edits
 
     try:
@@ -312,6 +391,129 @@ def _generate_minimal_edits(title: str, company: str, jd_text: str) -> _MinimalT
         return default_edits
 
 
+def tailor_from_jd(
+    title: str,
+    company: str,
+    jd_text: str,
+    *,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    """Tailor verbatim `data/resume.tex` directly from a job title, company, and JD text."""
+    load_env()
+    if not BASE_TEX_PATH.is_file():
+        return {"status": "error", "message": f"Base LaTeX template not found at {BASE_TEX_PATH}"}
+
+    clean_title = (title or "Backend Software Engineer").strip()
+    clean_company = (company or "Company").strip()
+    safe_company = _safe_slug(clean_company, "Company")
+    safe_role = _safe_slug(clean_title, "Role")
+
+    base_tex = BASE_TEX_PATH.read_text(encoding="utf-8")
+    edits = _generate_minimal_edits(clean_title, clean_company, (jd_text or "").strip(), use_llm=use_llm)
+    tailored_tex = apply_minimal_tex_edits(base_tex, edits)
+
+    try:
+        saved = _compile_and_save_tex(tailored_tex, safe_company, safe_role, auto_tighten=True)
+    except Exception as exc:
+        log.error("LaTeX tailoring/compile failed for %s / %s: %s", clean_company, clean_title, exc)
+        return {"status": "error", "message": f"LaTeX resume compile failed: {exc}"}
+
+    return {
+        "status": "ok",
+        "job_title": clean_title,
+        "company": clean_company,
+        "safe_company": safe_company,
+        "safe_role": safe_role,
+        **saved,
+        "diff_text": _build_tex_diff(base_tex, saved["tex_content"]),
+        "edits": edits.model_dump(),
+    }
+
+
+def recompile_custom_tex(
+    tex_content: str,
+    company: str,
+    title: str,
+    *,
+    prefix: str = "",
+    auto_tighten: bool = False,
+) -> dict[str, Any]:
+    """Recompile user-edited `.tex` text directly and overwrite the matching 1-page PDF."""
+    if not (tex_content or "").strip():
+        return {"status": "error", "message": "LaTeX text is empty."}
+    if r"\begin{document}" not in tex_content or r"\end{document}" not in tex_content:
+        return {"status": "error", "message": "Missing \\begin{document} or \\end{document} in LaTeX text."}
+
+    clean_title = (title or "Backend Software Engineer").strip()
+    clean_company = (company or "Company").strip()
+    safe_company = _safe_slug(clean_company, "Company")
+    safe_role = _safe_slug(clean_title, "Role")
+
+    base_tex = BASE_TEX_PATH.read_text(encoding="utf-8") if BASE_TEX_PATH.is_file() else ""
+    try:
+        saved = _compile_and_save_tex(
+            tex_content,
+            safe_company,
+            safe_role,
+            prefix=prefix or None,
+            auto_tighten=auto_tighten,
+        )
+    except Exception as exc:
+        return {"status": "error", "message": f"LaTeX compile error: {exc}"}
+
+    warning = ""
+    if int(saved.get("pages", 1)) > 1:
+        warning = f"Compiled to {saved['pages']} pages. Trim wording or click Auto-fit 1 Page."
+
+    return {
+        "status": "ok",
+        "job_title": clean_title,
+        "company": clean_company,
+        "safe_company": safe_company,
+        "safe_role": safe_role,
+        "warning": warning,
+        **saved,
+        "diff_text": _build_tex_diff(base_tex, saved["tex_content"]) if base_tex else "",
+    }
+
+
+def list_recent_tailored(limit: int = 12) -> list[dict[str, Any]]:
+    """List recently generated `.tex`+`.pdf` tailored resumes (newest first)."""
+    if not TAILORED_DIR.is_dir():
+        return []
+    dl_dirs: list[str] = []
+    if DOWNLOADS_RESUME_ROOT.is_dir():
+        dl_dirs = sorted(
+            (d.name for d in DOWNLOADS_RESUME_ROOT.iterdir() if d.is_dir() and (d / "Deepak_S_H.pdf").is_file()),
+            key=len,
+            reverse=True,
+        )
+    items: list[dict[str, Any]] = []
+    tex_files = sorted(TAILORED_DIR.glob("*.tex"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for tex_p in tex_files:
+        prefix = tex_p.stem
+        pdf_p = TAILORED_DIR / f"{prefix}.pdf"
+        if not pdf_p.is_file():
+            continue
+        matched_dl_dir = next((d for d in dl_dirs if prefix == d or prefix.startswith(d + "_")), "")
+        dl_path = str(DOWNLOADS_RESUME_ROOT / matched_dl_dir / "Deepak_S_H.pdf") if matched_dl_dir else ""
+        items.append(
+            {
+                "prefix": prefix,
+                "safe_company": matched_dl_dir or prefix.split("_", 1)[0],
+                "label": prefix.replace("_", " "),
+                "pdf_url": f"/api/tailor/pdf?name={prefix}.pdf",
+                "tex_path": str(tex_p),
+                "pdf_path": str(pdf_p),
+                "downloads_pdf_path": dl_path,
+                "updated_at": datetime.fromtimestamp(pdf_p.stat().st_mtime, timezone.utc).isoformat(),
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items
+
+
 def tailor_single_job(rowid: int, validation_mode: str = "normal") -> dict[str, Any]:
     """Tailor `data/resume.tex` minimally for a single job, compile strictly to 1-page PDF."""
     load_env()
@@ -331,48 +533,20 @@ def tailor_single_job(rowid: int, validation_mode: str = "normal") -> dict[str, 
     company = (row[3] or "Company").strip()
     jd_text = (row[5] or row[6] or "").strip()
 
-    safe_company = re.sub(r"[^\w\-]+", "_", company).strip("_")[:32] or "Company"
-    safe_role = re.sub(r"[^\w\-]+", "_", title).strip("_")[:32] or "Role"
-    prefix = f"{safe_company}_{safe_role}"
-
-    TAILORED_DIR.mkdir(parents=True, exist_ok=True)
-    tex_path = TAILORED_DIR / f"{prefix}.tex"
-    pdf_path = TAILORED_DIR / f"{prefix}.pdf"
+    safe_company = _safe_slug(company, "Company")
+    safe_role = _safe_slug(title, "Role")
 
     base_tex = BASE_TEX_PATH.read_text(encoding="utf-8")
     edits = _generate_minimal_edits(title, company, jd_text)
     tailored_tex = apply_minimal_tex_edits(base_tex, edits)
 
-    pages = 2
-    compiled_pdf: Path | None = None
     try:
-        for level in (1, 2):
-            candidate_tex = tighten_tex_to_one_page(tailored_tex, level=level)
-            tex_path.write_text(candidate_tex, encoding="utf-8")
-            compiled_pdf, pages = _compile_tex(tex_path, TAILORED_DIR)
-            if pages == 1:
-                break
-        if compiled_pdf is None or not compiled_pdf.is_file():
-            raise RuntimeError("PDF file missing after compile.")
+        saved = _compile_and_save_tex(tailored_tex, safe_company, safe_role, auto_tighten=True)
     except Exception as exc:
         log.error("LaTeX tailoring/compile failed for rowid=%d: %s", rowid, exc)
         return {"status": "error", "message": f"LaTeX resume compile failed: {exc}"}
 
-    # Copy single clean PDF to C:\Users\Admin\Downloads\resume\<Company>\Deepak_S_H.pdf
-    downloads_pdf_str = ""
-    try:
-        dl_dir = DOWNLOADS_RESUME_ROOT / safe_company
-        dl_dir.mkdir(parents=True, exist_ok=True)
-        for old_pdf in dl_dir.glob("*.pdf"):
-            if old_pdf.name != "Deepak_S_H.pdf":
-                old_pdf.unlink(missing_ok=True)
-        dl_target = dl_dir / "Deepak_S_H.pdf"
-        shutil.copy2(compiled_pdf, dl_target)
-        downloads_pdf_str = str(dl_target)
-    except Exception as exc:
-        log.warning("Could not copy PDF to Downloads folder: %s", exc)
-
-    rel_pdf = str(compiled_pdf.relative_to(APP_DIR))
+    rel_pdf = saved["rel_pdf"]
     now = datetime.now(timezone.utc).isoformat()
     c.execute(
         "UPDATE jobs SET tailored_resume_path=?, tailored_at=?, tailor_attempts=COALESCE(tailor_attempts,0)+1 WHERE rowid=?",
@@ -389,8 +563,8 @@ def tailor_single_job(rowid: int, validation_mode: str = "normal") -> dict[str, 
         "status": "ok",
         "job_title": title,
         "company": company,
-        "pages": pages,
-        "tex_path": str(tex_path),
+        "pages": saved["pages"],
+        "tex_path": saved["tex_path"],
         "tailored_resume_path": rel_pdf,
-        "downloads_pdf_path": downloads_pdf_str,
+        "downloads_pdf_path": saved["downloads_pdf_path"],
     }
