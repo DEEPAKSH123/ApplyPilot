@@ -20,6 +20,7 @@ from applypilot.multi_agent import (
     agent_outreach_critic,
     agent_outreach_optimizer,
     agent_scout,
+    auto_pipeline,
     contracts,
     lifecycle_db,
     orchestrator,
@@ -52,7 +53,10 @@ def _create_sample_db(db_path: Path) -> None:
             matched_profile TEXT,
             channel_bucket TEXT,
             date_posted TEXT,
-            referral_status TEXT
+            referral_status TEXT,
+            ignore_reason TEXT,
+            score_reasoning TEXT,
+            scored_at TEXT
         )
         """
     )
@@ -86,7 +90,7 @@ def _create_sample_db(db_path: Path) -> None:
         ("https://referral-community.kadegree.in/openings/99", "https://referral-community.kadegree.in/openings/99", "Backend Software Engineer", "ScaleUp", "Bengaluru, India", "kadegree_community", "2026-12-19T14:00:00+00:00", 8, "Go, Redis, Kafka distributed systems. 1-3 yrs.", "Go, Redis, Kafka distributed systems. 1-3 yrs.", None, None, None, None, 15, '["Go", "Redis"]', "go_backend", "referral"),
     ]
     conn.executemany(
-        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)",
         rows,
     )
     conn.execute(
@@ -280,23 +284,92 @@ class MultiAgentPipelineTests(unittest.TestCase):
             auto = simple_search.maybe_trigger_auto_search()
             self.assertFalse(auto["triggered"])
 
+    def test_auto_pipeline_filter_prune_and_tracking(self) -> None:
+        # Strict filter catches junk roles and non-India locations
+        ok_good, _ = auto_pipeline.check_strict_guardrails(
+            "Backend Engineer (Java/Go)", "AcmePay", "Bengaluru, India", "https://jobs.lever.co/acme/1", "1-3 yrs"
+        )
+        self.assertTrue(ok_good)
+        for bad_t, bad_l in (
+            ("Senior Sales Engineer", "Mumbai, India"),
+            ("Associate Backend Engineer", "Remote, United Kingdom"),
+            ("Site Reliability Engineer (1 to 3 Years)", "Pune, India"),
+            ("Finance Systems Functional SME", "Bengaluru, India"),
+        ):
+            ok_bad, _ = auto_pipeline.check_strict_guardrails(bad_t, "Corp", bad_l, "https://example.com/j")
+            self.assertFalse(ok_bad, f"Expected reject for {bad_t} / {bad_l}")
+
+        # Add an old unapplied row (> 7d) and an old applied row (> 7d)
+        conn = auto_pipeline.get_db_conn(self.db_path)
+        conn.execute(
+            "INSERT INTO jobs (url, title, site, location, discovered_at, apply_status) VALUES (?, ?, ?, ?, ?, ?)",
+            ("https://example.com/old_u", "Backend Engineer", "OldCo", "Bengaluru, India", "2026-11-01T00:00:00+00:00", None),
+        )
+        conn.execute(
+            "INSERT INTO jobs (url, title, site, location, discovered_at, apply_status, applied_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("https://example.com/old_a", "Backend Engineer", "AppCo", "Bengaluru, India", "2026-11-01T00:00:00+00:00", "applied", "2026-11-02T00:00:00+00:00"),
+        )
+        conn.execute(
+            "INSERT INTO jobs (url, title, site, location, discovered_at, full_description) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "https://example.com/fresh_unrated",
+                "Backend Engineer - Go/Java",
+                "PayCo",
+                "Bengaluru, India",
+                "2026-12-20T01:00:00+00:00",
+                "Build high-throughput distributed microservices in Go, Java, Spring Boot, Kafka, and Redis with MySQL. 1-3 years experience in backend payments.",
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        deleted = auto_pipeline.prune_stale_jobs(self.db_path, max_age_days=7)
+        self.assertEqual(deleted, 1)
+
+        filt = auto_pipeline.apply_strict_filter(self.db_path, max_years=4)
+        self.assertGreaterEqual(filt["filtered_out"], 3)
+        self.assertGreaterEqual(filt["kept"], 1)
+
+        rate_res = auto_pipeline.rate_unscored_jobs(self.db_path, limit=10, use_llm=False, pace_seconds=0)
+        self.assertGreaterEqual(rate_res["rated"], 1)
+
+        listing = auto_pipeline.list_pipeline_jobs(self.db_path, view="all", threshold=7)
+        self.assertGreaterEqual(listing["summary"]["recent"], 1)
+        first_id = listing["jobs"][0]["rowid"]
+        self.assertTrue(auto_pipeline.update_referral_tracking(first_id, referral_status="dm_sent", referral_contact="Asha", db_path=self.db_path))
+        self.assertTrue(auto_pipeline.update_apply_status(first_id, "applied", db_path=self.db_path))
+
+        applied_listing = auto_pipeline.list_pipeline_jobs(self.db_path, view="applied", threshold=7)
+        applied_ids = {j["rowid"] for j in applied_listing["jobs"]}
+        self.assertIn(first_id, applied_ids)
+
     def test_ui_server_endpoints(self) -> None:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.SimpleJobHelperHandler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.AutoJobsUIHandler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             with patch.object(ui_server, "DB_PATH", self.db_path):
                 html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
-                self.assertIn("ApplyPilot — Recent Jobs (Last 7 Days)", html)
+                self.assertIn("ApplyPilot — Automated Job Feed", html)
                 self.assertNotIn("window.open(", html)
 
-                jobs_resp = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs?limit=20").read().decode("utf-8"))
-                self.assertGreaterEqual(jobs_resp["summary"]["total_jobs"], 1)
-                self.assertTrue(all(j["url"].startswith("http") for j in jobs_resp["jobs"]))
+                status = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status").read().decode("utf-8"))
+                self.assertIn("config", status)
+                self.assertIn("schedule", status)
 
-                status = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/search/status").read().decode("utf-8"))
-                self.assertIn("source_results", status)
+                jobs_resp = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs?view=all").read().decode("utf-8"))
+                self.assertGreaterEqual(len(jobs_resp["jobs"]), 1)
+                self.assertTrue(all(j["url"].startswith("http") for j in jobs_resp["jobs"]))
+                jid = jobs_resp["jobs"][0]["rowid"]
+
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/jobs/{jid}/referral",
+                    data=json.dumps({"referral_status": "dm_sent", "referral_contact": "Kiran"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                self.assertTrue(json.loads(urllib.request.urlopen(req).read().decode("utf-8"))["ok"])
         finally:
             server.shutdown()
             server.server_close()

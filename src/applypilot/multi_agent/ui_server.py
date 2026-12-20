@@ -1,46 +1,120 @@
-"""Simple 5-Step Job Helper UI (http://127.0.0.1:8501).
+"""Simple Local UI for ApplyPilot's Automated Background Pipeline (http://127.0.0.1:8501).
 
-Built cleanly one step at a time — ZERO clutter:
-  Step 1 [LIVE]: Automatic background + manual Job Search across configured sources
-  Step 2 [Next]: JD Reader & Fit Rating (/10 — Good Fit / Not a Fit + reason)
-  Step 3 [Next]: Auto-Tailor Resume PDF when score >= threshold (7 or 8)
-  Step 4 [Next]: Clickable Job Link + Simple Apply Status Tracker
-  Step 5 [Next]: Referral Tracking (LinkedIn & others) + Ready Message
+Zero Google Sheets / OAuth / Drive dependencies. Matches the YouTube setup:
+- Windows Task Scheduler runs `auto_pipeline.py` automatically (07:30, 13:30, 19:30 IST).
+- This tiny UI just displays the finished results:
+  Role + Job Link | Fit /10 & Reason | Tailored PDF | Apply Status | Referral & Message.
 
 Browser safety invariants:
-- Native `<a href="..." target="_blank" rel="noopener noreferrer">` only (never `window.open`).
+- Native HTML `<a href="..." target="_blank" rel="noopener noreferrer">` only (never `window.open`).
+- Clipboard copy via `navigator.clipboard.writeText(...)`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
+import re
+import subprocess
 import threading
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
-from applypilot.config import DB_PATH, load_env
-from applypilot.multi_agent.simple_search import (
-    ALL_SOURCES,
-    SOURCE_LABELS,
-    get_search_state,
-    list_recent_jobs,
-    maybe_trigger_auto_search,
-    start_search_run,
-    update_search_settings,
+from applypilot.config import APP_DIR, DB_PATH, load_env
+from applypilot.multi_agent.auto_pipeline import (
+    AUTO_LOG_FILE,
+    AUTO_STATUS_FILE,
+    get_config,
+    get_db_conn,
+    list_pipeline_jobs,
+    run_auto_pipeline,
+    save_config,
+    update_apply_status,
+    update_referral_tracking,
 )
+from applypilot.multi_agent.contracts import load_json_safe
 
 load_env()
+
+_RUN_LOCK = threading.Lock()
+_IS_RUNNING = False
+_LAST_TAILOR_MSG = ""
+
+
+def _read_log_tail(max_lines: int = 45) -> str:
+    if not AUTO_LOG_FILE.is_file():
+        return "(no log yet)"
+    lines = AUTO_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-max_lines:])
+
+
+def _query_schedule_info() -> dict[str, str]:
+    info: dict[str, str] = {"status": "Not scheduled", "next_run": "-"}
+    try:
+        proc = subprocess.run(
+            ["schtasks", "/query", "/tn", "ApplyPilot_Auto_Pipeline", "/fo", "LIST"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+        )
+        if proc.returncode != 0:
+            return info
+        info["status"] = "Ready"
+        for line in proc.stdout.splitlines():
+            if line.startswith("Status:"):
+                info["status"] = line.split(":", 1)[1].strip()
+            elif line.startswith("Next Run Time:"):
+                info["next_run"] = line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return info
+
+
+def _launch_pipeline_bg() -> tuple[bool, str]:
+    global _IS_RUNNING
+    with _RUN_LOCK:
+        if _IS_RUNNING:
+            return False, "Auto pipeline is already running."
+        _IS_RUNNING = True
+
+    def _runner() -> None:
+        global _IS_RUNNING
+        try:
+            run_auto_pipeline()
+        finally:
+            with _RUN_LOCK:
+                _IS_RUNNING = False
+
+    threading.Thread(target=_runner, daemon=True, name="auto-pipeline-bg").start()
+    return True, "Started background pipeline (Prune → Scan → Filter → Fetch JD → Rate → Tailor)."
+
+
+def _launch_single_tailor_bg(rowid: int) -> tuple[bool, str]:
+    def _runner() -> None:
+        global _LAST_TAILOR_MSG
+        try:
+            from applypilot.scoring.jit_tailor import tailor_single_job
+            res = tailor_single_job(rowid)
+            _LAST_TAILOR_MSG = f"Tailored #{rowid}: {res.get('status')}"
+        except Exception as exc:
+            _LAST_TAILOR_MSG = f"Tailor #{rowid} error: {exc}"
+
+    threading.Thread(target=_runner, daemon=True, name=f"tailor-{rowid}").start()
+    return True, f"Tailoring resume PDF for job #{rowid} in background..."
+
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>ApplyPilot — Simple 5-Step Job Helper</title>
+<title>ApplyPilot — Auto Jobs</title>
 <style>
   :root {
     --bg:#0d1117; --card:#161b22; --card2:#11161e; --border:#30363d;
@@ -49,313 +123,312 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.4; }
-  header { padding:14px 22px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--card2); gap:12px; flex-wrap:wrap; }
-  h1 { margin:0; font-size:18px; }
-  h2 { margin:0 0 10px; font-size:15px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  header { padding:13px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--card2); gap:12px; flex-wrap:wrap; position:sticky; top:0; z-index:10; }
+  h1 { margin:0; font-size:17px; }
   .sub { color:var(--muted); font-size:12px; }
-  main { max-width:1180px; margin:0 auto; padding:20px; display:grid; gap:16px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
-  .steps { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:10px; }
-  .step { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:11px 13px; }
-  .step.active { border-color:#388bfd; background:rgba(31,111,235,.1); }
-  .step .k { font-size:11px; color:var(--muted); font-weight:700; text-transform:uppercase; }
-  .step .t { font-size:13.5px; font-weight:600; margin-top:2px; }
-  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:10px; }
-  .btn { border:1px solid var(--border); background:#21262d; color:var(--text); padding:7px 13px; border-radius:7px; cursor:pointer; font-size:12.5px; font-weight:600; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }
+  main { max-width:1280px; margin:0 auto; padding:18px; display:grid; gap:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; }
+  .kpi { background:var(--card); border:1px solid var(--border); border-radius:9px; padding:10px 13px; }
+  .kpi .n { font-size:21px; font-weight:700; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .btn { border:1px solid var(--border); background:#21262d; color:var(--text); padding:6px 12px; border-radius:7px; cursor:pointer; font-size:12px; font-weight:600; text-decoration:none; display:inline-flex; align-items:center; gap:5px; }
   .btn:hover { border-color:var(--accent); }
   .btn.primary { background:#1f6feb; border-color:#388bfd; }
-  .btn:disabled { opacity:0.6; cursor:not-allowed; }
-  .btn.small { padding:4px 9px; font-size:11.5px; }
+  .btn.small { padding:4px 8px; font-size:11.5px; }
+  .btn:disabled { opacity:.6; cursor:not-allowed; }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; }
-  .b-ok { background:rgba(46,160,67,.2); color:var(--green); }
-  .b-running { background:rgba(88,166,255,.2); color:var(--accent); }
-  .b-error { background:rgba(248,81,73,.2); color:var(--red); }
-  .b-idle,.b-skipped { background:#21262d; color:var(--muted); }
-  .b-amber { background:rgba(210,153,34,.18); color:var(--amber); }
-  label.chk { font-size:12.5px; color:#c9d1d9; display:inline-flex; align-items:center; gap:5px; cursor:pointer; }
-  input[type=text], select { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:7px; padding:6px 10px; font-size:12.5px; }
-  input[type=text] { min-width:220px; }
-  .sources { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:8px; margin-top:12px; }
-  .src-box { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:9px 11px; }
+  .b-ok,.b-good { background:rgba(46,160,67,.2); color:var(--green); }
+  .b-maybe,.b-running,.b-skipped { background:rgba(210,153,34,.18); color:var(--amber); }
+  .b-bad,.b-failed { background:rgba(248,81,73,.2); color:var(--red); }
+  .b-idle { background:#21262d; color:var(--muted); }
+  .chip { display:inline-block; padding:1px 6px; border-radius:5px; font-size:10.5px; background:#21262d; border:1px solid var(--border); color:#c9d1d9; margin:2px 3px 0 0; }
+  .chip.miss { border-color:rgba(248,81,73,.4); color:#ff7b72; }
+  input[type=text], select { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 8px; font-size:12px; }
+  input.contact { width:135px; margin-top:4px; padding:3px 6px; font-size:11px; }
   .table-wrap { overflow-x:auto; }
   table { width:100%; border-collapse:collapse; font-size:12.5px; }
-  th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
   th { color:var(--muted); font-size:11px; text-transform:uppercase; font-weight:600; }
   a { color:var(--accent); text-decoration:none; }
   a:hover { text-decoration:underline; }
+  pre { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:10px; font-size:11.5px; max-height:240px; overflow:auto; white-space:pre-wrap; margin:10px 0 0; }
   .toast { position:fixed; bottom:18px; right:18px; background:#238636; color:#fff; padding:9px 14px; border-radius:8px; font-size:12.5px; font-weight:600; display:none; z-index:99; }
 </style>
 </head>
 <body>
 <header>
   <div>
-    <h1>ApplyPilot — Recent Jobs (Last 7 Days)</h1>
-    <div class="sub" id="statusLine">Loading recent jobs...</div>
+    <h1>ApplyPilot — Automated Job Feed</h1>
+    <div class="sub" id="statusLine">Loading...</div>
   </div>
-  <div class="row" style="margin:0;">
+  <div class="row">
+    <label class="sub">Auto-tailor &ge;</label>
+    <select id="selThreshold" onchange="saveThreshold()">
+      <option value="7">7 / 10</option>
+      <option value="8">8 / 10</option>
+    </select>
+    <button class="btn primary" id="btnRun" onclick="runNow()">Run Now</button>
+    <button class="btn" onclick="toggleLog()">Log</button>
     <button class="btn" onclick="refresh()">Refresh</button>
   </div>
 </header>
 <main>
-  <!-- Background Search Status & Controls -->
-  <section class="card" id="searchCard"></section>
+  <section class="kpis" id="kpiRow"></section>
+  <section class="card" id="statusCard" style="display:none;"></section>
 
-  <!-- Clean Jobs Table -->
   <section class="card">
-    <h2>
-      <span id="jobsHeading">Recent Jobs (Last 7 Days)</span>
-      <span class="row" style="margin:0;">
-        <input type="text" id="filterQuery" placeholder="Filter title, company, city..." oninput="debouncedLoadJobs()" />
-        <select id="filterSource" onchange="loadJobs()">
-          <option value="">All sources</option>
-          <option value="greenhouse">Greenhouse</option>
-          <option value="lever">Lever</option>
-          <option value="smartrecruiters">SmartRecruiters</option>
-          <option value="ashby">Ashby</option>
-          <option value="workday">Workday</option>
-          <option value="linkedin">LinkedIn</option>
-          <option value="indeed">Indeed</option>
-          <option value="kadegree">KaDegree</option>
-        </select>
-        <label class="chk"><input type="checkbox" id="filterJd" onchange="loadJobs()" /> With JD only</label>
-        <label class="chk"><input type="checkbox" id="filterApplied" onchange="loadJobs()" /> Show applied</label>
-      </span>
-    </h2>
-    <div class="table-wrap" id="jobsTableWrap"></div>
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <div class="row" id="filterPills">
+        <button class="btn small primary" data-view="all" onclick="setView('all')">All Recent</button>
+        <button class="btn small" data-view="good_fit" onclick="setView('good_fit')">Good Fit</button>
+        <button class="btn small" data-view="pdf_ready" onclick="setView('pdf_ready')">PDF Ready</button>
+        <button class="btn small" data-view="hide_bad" onclick="setView('hide_bad')">Hide Not-a-Fit</button>
+        <button class="btn small" data-view="applied" onclick="setView('applied')">Applied</button>
+      </div>
+      <input type="text" id="filterQuery" placeholder="Search role, company, city..." oninput="debouncedLoad()" style="min-width:220px;" />
+    </div>
+    <div class="table-wrap" id="jobsWrap"></div>
   </section>
 </main>
 <div class="toast" id="toast"></div>
 <script>
-let SEARCH_STATE = null;
-let JOBS_DATA = null;
-let _debounce = null;
+let STATE = null;
+let JOBS = null;
+let VIEW = 'all';
+let SHOW_LOG = false;
+let _deb = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
-
+function encAttr(s) {
+  return encodeURIComponent(String(s ?? '')).replace(/'/g, '%27');
+}
 function toast(msg, isErr=false) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.background = isErr ? '#da3633' : '#238636';
   el.style.display = 'block';
   clearTimeout(window._tt);
-  window._tt = setTimeout(() => { el.style.display = 'none'; }, 2800);
+  window._tt = setTimeout(() => { el.style.display = 'none'; }, 2600);
 }
-
 function shortDate(iso) {
   if (!iso) return '-';
   const d = new Date(iso);
   if (isNaN(d.getTime())) return String(iso).slice(0, 10);
   return d.toLocaleString('en-IN', { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit' });
 }
-
+async function copyMsg(encoded) {
+  try {
+    await navigator.clipboard.writeText(decodeURIComponent(encoded));
+    toast('Referral message copied');
+  } catch (e) {
+    toast('Clipboard blocked', true);
+  }
+}
 async function api(url, opts) {
   const r = await fetch(url, opts);
   const data = await r.json();
-  return { ok: r.ok, status: r.status, data };
+  return { ok: r.ok, data };
 }
-
-function debouncedLoadJobs() {
-  clearTimeout(_debounce);
-  _debounce = setTimeout(loadJobs, 220);
+function debouncedLoad() {
+  clearTimeout(_deb);
+  _deb = setTimeout(loadJobs, 200);
 }
-
-async function loadSearchStatus() {
-  const res = await api('/api/search/status');
-  if (res.ok) {
-    SEARCH_STATE = res.data;
-    renderSearchCard();
-  }
+function setView(v) {
+  VIEW = v;
+  document.querySelectorAll('#filterPills button').forEach(b => {
+    b.classList.toggle('primary', b.dataset.view === v);
+  });
+  loadJobs();
 }
-
+function toggleLog() {
+  SHOW_LOG = !SHOW_LOG;
+  renderStatus();
+}
+async function saveThreshold() {
+  const val = Number(document.getElementById('selThreshold').value || 7);
+  const res = await api('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ tailor_threshold: val })
+  });
+  if (res.ok) { toast(`Auto-tailor cutoff set to ≥ ${val}/10`); await refresh(); }
+}
+async function runNow() {
+  const res = await api('/api/run', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+  toast(res.data.message || 'Started', !res.ok);
+  await loadStatus();
+}
+async function setApply(rowid, status) {
+  const res = await api(`/api/jobs/${rowid}/apply`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ status })
+  });
+  toast(res.ok ? `Marked ${status.replace('_',' ')}` : 'Update failed', !res.ok);
+  await loadJobs();
+}
+async function setRef(rowid, refStatus, contactElId) {
+  const contact = document.getElementById(contactElId)?.value ?? '';
+  const res = await api(`/api/jobs/${rowid}/referral`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ referral_status: refStatus, referral_contact: contact })
+  });
+  toast(res.ok ? 'Referral saved' : 'Save failed', !res.ok);
+  if (res.ok) await loadJobs();
+}
+async function tailorOne(rowid) {
+  const res = await api(`/api/jobs/${rowid}/tailor`, { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+  toast(res.data.message || 'Tailoring...', !res.ok);
+  setTimeout(loadJobs, 6000);
+}
+async function loadStatus() {
+  const res = await api('/api/status');
+  if (res.ok) { STATE = res.data; renderStatus(); }
+}
 async function loadJobs() {
   const q = document.getElementById('filterQuery')?.value || '';
-  const src = document.getElementById('filterSource')?.value || '';
-  const onlyJd = document.getElementById('filterJd')?.checked ? '1' : '0';
-  const showApplied = document.getElementById('filterApplied')?.checked ? '1' : '0';
-  const params = new URLSearchParams({ limit: '80', query: q, source: src, only_with_jd: onlyJd, include_applied: showApplied });
+  const params = new URLSearchParams({ view: VIEW, query: q, limit: '100' });
   const res = await api('/api/jobs?' + params.toString());
-  if (res.ok) {
-    JOBS_DATA = res.data;
-    renderJobs();
-  }
+  if (res.ok) { JOBS = res.data; renderJobs(); }
 }
-
 async function refresh() {
-  await Promise.all([loadSearchStatus(), loadJobs()]);
+  await Promise.all([loadStatus(), loadJobs()]);
 }
 
-function selectedSources() {
-  return Array.from(document.querySelectorAll('input[name="srcChk"]:checked')).map(el => el.value);
-}
+function renderStatus() {
+  const s = STATE || {};
+  const lr = s.last_run || {};
+  const cfg = s.config || {};
+  const sched = s.schedule || {};
+  const steps = lr.steps || {};
 
-async function saveSettings() {
-  const autoEnabled = Boolean(document.getElementById('chkAuto')?.checked);
-  const hours = Number(document.getElementById('selHours')?.value || 8);
-  const enabledSources = selectedSources();
-  const res = await api('/api/search/settings', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({
-      auto_search_enabled: autoEnabled,
-      linkedin_hours: hours,
-      enabled_sources: enabledSources,
-    }),
-  });
-  if (res.ok) toast('Search settings saved');
-}
-
-async function runSearchNow() {
-  const sources = selectedSources();
-  const hours = Number(document.getElementById('selHours')?.value || 8);
-  const res = await api('/api/search/run', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ sources, linkedin_hours: hours }),
-  });
-  toast(res.data.message || (res.ok ? 'Search started' : 'Could not start search'), !res.ok);
-  await loadSearchStatus();
-}
-
-function renderSearchCard() {
-  const s = SEARCH_STATE || {};
-  const cfg = s.settings || {};
-  const enabled = new Set(cfg.enabled_sources || ['ats', 'linkedin', 'indeed', 'workday']);
-  const results = s.source_results || {};
-  const sum = JOBS_DATA?.summary || {};
+  document.getElementById('selThreshold').value = String(cfg.tailor_threshold || 7);
+  const btn = document.getElementById('btnRun');
+  btn.disabled = Boolean(s.is_running);
+  btn.textContent = s.is_running ? 'Running...' : 'Run Now';
 
   document.getElementById('statusLine').textContent = s.is_running
-    ? `Searching jobs now (${s.trigger || 'manual'} trigger)...`
-    : `Step 1 active • Last search: ${shortDate(s.finished_at)} • ${sum.total_jobs ?? '-'} jobs stored (${sum.with_jd ?? '-'} with full JD)`;
+    ? 'Background pipeline running (Prune → Scan → Filter → Fetch JD → Rate → Tailor)...'
+    : `Last auto run: ${shortDate(lr.finished_at)} (${lr.status || 'not run'}) • Next scheduled: ${sched.next_run || '-'}`;
 
-  const sourceBoxes = Object.entries(results).map(([key, info]) => {
-    const st = info.status || 'idle';
-    const err = info.error ? `<div class="sub" style="color:var(--red);margin-top:4px;">${esc(info.error.slice(0, 120))}</div>` : '';
-    return `<div class="src-box">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-        <label class="chk">
-          <input type="checkbox" name="srcChk" value="${esc(key)}" ${enabled.has(key) ? 'checked' : ''} onchange="saveSettings()" />
-          <strong>${esc(info.label || key)}</strong>
-        </label>
-        <span class="badge b-${esc(st)}">${esc(st)}</span>
-      </div>
-      <div class="sub" style="margin-top:5px;">Found: <b>${esc(info.found || 0)}</b> &bull; New: <b>${esc(info.new || 0)}</b> &bull; ${esc(info.duration_sec || 0)}s</div>
-      ${err}
-    </div>`;
-  }).join('');
+  const chips = Object.entries(steps).map(([k, v]) => {
+    const st = v.status || 'idle';
+    const detail = k === 'prune' ? `${v.deleted_old ?? 0} old removed`
+      : k === 'scan' ? `+${v.total_new ?? 0} new / ${v.total_found ?? 0}`
+      : k === 'filter' ? `${v.kept ?? 0} kept, ${v.filtered_out ?? 0} dropped`
+      : k === 'fetch_jd' ? `${v.fetched ?? 0} fetched, ${v.rejected_yoe ?? 0} >4y`
+      : k === 'rate' ? `${v.rated ?? 0} rated (${v.good_fit ?? 0} good)`
+      : k === 'tailor' ? `${v.tailored ?? 0} PDFs`
+      : st;
+    return `<span class="badge ${st==='ok'?'b-ok':(st==='skipped'?'b-idle':'b-bad')}">${esc(k)}: ${esc(detail)}</span>`;
+  }).join(' ');
 
-  document.getElementById('searchCard').innerHTML = `
-    <h2>
-      <span>Background Job Scan</span>
-      <span class="badge ${s.is_running ? 'b-running' : (s.finished_at ? 'b-ok' : 'b-idle')}">
-        ${s.is_running ? 'Searching...' : (s.finished_at ? `+${esc(s.total_new || 0)} new / ${esc(s.total_found || 0)} found` : 'Ready')}
-      </span>
-    </h2>
-    <div class="sub">
-      Runs automatically in the background when you open this page (if last search is older than <b>${esc(cfg.auto_search_cooldown_minutes || 60)} min</b>), or click below anytime.
-    </div>
-    <div class="row">
-      <button class="btn primary" ${s.is_running ? 'disabled' : ''} onclick="runSearchNow()">
-        ${s.is_running ? 'Searching...' : 'Search Jobs Now'}
-      </button>
-      <label class="chk">
-        <input type="checkbox" id="chkAuto" ${cfg.auto_search_enabled ? 'checked' : ''} onchange="saveSettings()" />
-        Auto-search on open
-      </label>
-      <label class="chk">
-        LinkedIn window:
-        <select id="selHours" onchange="saveSettings()">
-          <option value="4" ${Number(cfg.linkedin_hours)===4?'selected':''}>Last 4h</option>
-          <option value="8" ${Number(cfg.linkedin_hours)===8?'selected':''}>Last 8h</option>
-          <option value="24" ${Number(cfg.linkedin_hours)===24?'selected':''}>Last 24h</option>
-        </select>
-      </label>
-    </div>
-    <div class="sources">${sourceBoxes}</div>
-  `;
+  const card = document.getElementById('statusCard');
+  if (SHOW_LOG || s.is_running || chips) {
+    card.style.display = 'block';
+    card.innerHTML = `<div class="row" style="justify-content:space-between;">
+      <div class="row">${chips || '<span class="sub">No run summary yet. Click Run Now.</span>'}</div>
+      <span class="sub">Schedule: ${esc(sched.status || '-')}</span>
+    </div>${SHOW_LOG ? `<pre>${esc(s.log_tail || '(empty)')}</pre>` : ''}`;
+  } else {
+    card.style.display = 'none';
+  }
 }
 
 function renderJobs() {
-  const sum = JOBS_DATA?.summary || {};
-  const jobs = JOBS_DATA?.jobs || [];
-  document.getElementById('jobsHeading').textContent = `Found Jobs (${jobs.length} shown of ${sum.total_jobs || 0} • ${sum.with_jd || 0} with JD)`;
+  const sum = JOBS?.summary || {};
+  const list = JOBS?.jobs || [];
+  const thr = STATE?.config?.tailor_threshold || 7;
 
-  if (!jobs.length) {
-    document.getElementById('jobsTableWrap').innerHTML = `<div class="sub" style="padding:12px 0;">No jobs match this filter. Click <b>Search Jobs Now</b> to fetch fresh openings.</div>`;
+  document.getElementById('kpiRow').innerHTML = `
+    <div class="kpi"><div class="sub">Recent (&le;7d)</div><div class="n">${esc(sum.recent || 0)}</div></div>
+    <div class="kpi"><div class="sub">Good Fit (&ge;${esc(thr)})</div><div class="n" style="color:var(--green);">${esc(sum.good_fit || 0)}</div></div>
+    <div class="kpi"><div class="sub">PDF Ready</div><div class="n" style="color:var(--accent);">${esc(sum.pdf_ready || 0)}</div></div>
+    <div class="kpi"><div class="sub">Applied</div><div class="n">${esc(sum.applied || 0)}</div></div>
+    <div class="kpi"><div class="sub">Referrals Tracked</div><div class="n" style="color:var(--amber);">${esc(sum.referrals_asked || 0)}</div></div>
+  `;
+
+  if (!list.length) {
+    document.getElementById('jobsWrap').innerHTML = `<div class="sub" style="padding:14px 0;">No matching jobs in this view.</div>`;
     return;
   }
 
   let html = `<table><thead><tr>
-    <th>Role &amp; Company</th>
-    <th>Source / Found</th>
-    <th>JD Text</th>
-    <th>Fit /10</th>
-    <th>Resume</th>
-    <th>Apply</th>
-    <th>Referral</th>
+    <th style="min-width:230px;">Job &amp; Link</th>
+    <th style="min-width:240px;">Fit /10 &amp; Reason</th>
+    <th style="min-width:110px;">Resume PDF</th>
+    <th style="min-width:120px;">Apply</th>
+    <th style="min-width:225px;">Referral &amp; Message</th>
   </tr></thead><tbody>`;
 
-  for (const j of jobs) {
-    const jdBadge = j.has_jd
-      ? `<span class="badge b-ok">Ready</span><div class="sub">${Math.round(j.jd_len / 100) / 10}k chars</div>`
-      : `<span class="badge b-amber">Missing</span>`;
-    const fitCell = (j.fit_score && j.fit_score > 0)
-      ? `<b>${esc(j.fit_score)}/10</b>`
-      : `<span class="sub">—</span>`;
-    const resCell = j.has_tailored_resume
-      ? `<span class="badge b-ok">Saved</span>`
-      : `<span class="sub">—</span>`;
-    const appCell = (j.apply_status || '').toLowerCase() === 'applied'
-      ? `<span class="badge b-ok">Applied</span>`
-      : `<a class="btn small" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">Open Job</a>`;
-    const refCell = j.referral_status
-      ? `<span class="badge b-running">${esc(j.referral_status)}</span>`
-      : `<span class="sub">—</span>`;
+  for (const j of list) {
+    const score = j.fit_score;
+    const cls = !score ? 'b-idle' : (score >= 7 ? 'b-good' : (score >= 5 ? 'b-maybe' : 'b-bad'));
+    const skills = (j.matched_skills || []).map(sk => `<span class="chip">${esc(sk)}</span>`).join('')
+      + (j.missing_skills || []).map(sk => `<span class="chip miss">-${esc(sk)}</span>`).join('');
+    const fitHtml = score
+      ? `<span class="badge ${cls}">${esc(score)}/10 &bull; ${esc(j.verdict || '')}</span>
+         <div class="sub" style="margin-top:4px;">${esc(j.reason || '')}</div>
+         <div>${skills}</div>`
+      : `<span class="badge b-idle">${j.has_jd ? 'Pending Rating' : 'JD Pending'}</span>`;
 
+    const pdfHtml = j.has_pdf
+      ? `<a class="btn small" href="/api/resume/${esc(j.rowid)}" target="_blank" rel="noopener noreferrer">Open PDF</a>`
+      : (j.has_jd ? `<button class="btn small" onclick="tailorOne(${j.rowid})">Tailor</button>` : `<span class="sub">—</span>`);
+
+    const cid = `refc_${j.rowid}`;
     html += `<tr>
       <td>
         <a href="${esc(j.url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(j.title)}</strong></a>
-        <div class="sub">${esc(j.company || 'Unknown')} &bull; ${esc(j.location || '-')} ${j.num_applicants != null ? `&bull; ${esc(j.num_applicants)} applicants` : ''}</div>
+        <div class="sub">${esc(j.company || '-')} &bull; ${esc(j.location || '-')}</div>
+        <div class="sub">${esc(j.strategy || '')} &bull; ${esc(shortDate(j.discovered_at))}${j.num_applicants != null ? ` &bull; ${esc(j.num_applicants)} app` : ''}</div>
+      </td>
+      <td>${fitHtml}</td>
+      <td>${pdfHtml}</td>
+      <td>
+        <select onchange="setApply(${j.rowid}, this.value)">
+          <option value="not_applied" ${j.apply_status==='not_applied'?'selected':''}>Not Applied</option>
+          <option value="applied" ${j.apply_status==='applied'?'selected':''}>Applied</option>
+          <option value="skipped" ${j.apply_status==='skipped'?'selected':''}>Skipped</option>
+        </select>
+        ${j.applied_at ? `<div class="sub" style="margin-top:3px;">${esc(shortDate(j.applied_at))}</div>` : ''}
       </td>
       <td>
-        <div>${esc(j.strategy || '-')}</div>
-        <div class="sub">${esc(shortDate(j.discovered_at))}</div>
+        <div class="row" style="gap:5px;">
+          <select id="refs_${j.rowid}" onchange="setRef(${j.rowid}, this.value, '${cid}')">
+            <option value="not_asked" ${j.referral_status==='not_asked'?'selected':''}>Not Asked</option>
+            <option value="dm_sent" ${j.referral_status==='dm_sent'?'selected':''}>DM Sent</option>
+            <option value="replied" ${j.referral_status==='replied'?'selected':''}>Replied</option>
+            <option value="referred" ${j.referral_status==='referred'?'selected':''}>Referred</option>
+          </select>
+          <a class="btn small" href="${esc(j.linkedin_people_url)}" target="_blank" rel="noopener noreferrer">People</a>
+          <button class="btn small" onclick="copyMsg('${encAttr(j.referral_message)}')">Copy Msg</button>
+        </div>
+        <input class="contact" type="text" id="${cid}" value="${esc(j.referral_contact || '')}" placeholder="Contact name..." onblur="setRef(${j.rowid}, document.getElementById('refs_${j.rowid}').value, '${cid}')" />
       </td>
-      <td>${jdBadge}</td>
-      <td>${fitCell}</td>
-      <td>${resCell}</td>
-      <td>${appCell}</td>
-      <td>${refCell}</td>
     </tr>`;
   }
+
   html += `</tbody></table>`;
-  document.getElementById('jobsTableWrap').innerHTML = html;
-  renderSearchCard();
+  document.getElementById('jobsWrap').innerHTML = html;
 }
 
-async function init() {
-  await refresh();
-  // Step 1 requirement: trigger automatic background search on open if cooldown elapsed
-  await api('/api/search/auto_check', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
-  await loadSearchStatus();
-}
-
-init();
+refresh();
 setInterval(() => {
-  if (SEARCH_STATE?.is_running) {
-    loadSearchStatus().then(() => {
-      if (!SEARCH_STATE?.is_running) loadJobs();
+  if (STATE?.is_running) {
+    loadStatus().then(() => {
+      if (!STATE?.is_running) loadJobs();
     });
   }
-}, 2500);
+}, 3000);
 </script>
 </body>
 </html>
 """
 
 
-class SimpleJobHelperHandler(BaseHTTPRequestHandler):
+class AutoJobsUIHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
@@ -393,27 +466,59 @@ class SimpleJobHelperHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if path == "/api/search/status":
-            self._send_json(get_search_state())
+        if path == "/api/status":
+            with _RUN_LOCK:
+                running = _IS_RUNNING
+            self._send_json(
+                {
+                    "is_running": running,
+                    "config": get_config(),
+                    "last_run": load_json_safe(AUTO_STATUS_FILE, {}),
+                    "schedule": _query_schedule_info(),
+                    "log_tail": _read_log_tail(),
+                    "last_tailor_msg": _LAST_TAILOR_MSG,
+                }
+            )
             return
 
         if path == "/api/jobs":
             qs = urllib.parse.parse_qs(parsed.query)
-            limit = int((qs.get("limit") or ["80"])[0])
-            source = (qs.get("source") or [""])[0]
+            view = (qs.get("view") or ["all"])[0]
             query = (qs.get("query") or [""])[0]
-            only_with_jd = (qs.get("only_with_jd") or ["0"])[0] == "1"
-            include_applied = (qs.get("include_applied") or ["0"])[0] == "1"
-            self._send_json(
-                list_recent_jobs(
-                    DB_PATH,
-                    limit=limit,
-                    source=source,
-                    query=query,
-                    only_with_jd=only_with_jd,
-                    include_applied=include_applied,
-                )
-            )
+            limit = int((qs.get("limit") or ["100"])[0])
+            thr = int(get_config()["tailor_threshold"])
+            self._send_json(list_pipeline_jobs(DB_PATH, view=view, query=query, limit=limit, threshold=thr))
+            return
+
+        m_res = re.match(r"^/api/resume/(\d+)$", path)
+        if m_res:
+            rowid = int(m_res.group(1))
+            conn = get_db_conn(DB_PATH)
+            try:
+                row = conn.execute("SELECT tailored_resume_path FROM jobs WHERE rowid = ?", (rowid,)).fetchone()
+            finally:
+                conn.close()
+            if not row or not row["tailored_resume_path"]:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            raw_path = Path(str(row["tailored_resume_path"]))
+            candidate = (raw_path if raw_path.is_absolute() else (APP_DIR / raw_path)).resolve()
+            try:
+                candidate.relative_to(APP_DIR.resolve())
+            except ValueError:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            if not candidate.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            mime, _ = mimetypes.guess_type(str(candidate))
+            payload = candidate.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime or "application/pdf")
+            self.send_header("Content-Disposition", f'inline; filename="{candidate.name}"')
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
@@ -423,34 +528,54 @@ class SimpleJobHelperHandler(BaseHTTPRequestHandler):
         path = parsed.path
         body = self._read_json_body()
 
-        if path == "/api/search/auto_check":
-            self._send_json(maybe_trigger_auto_search())
-            return
-
-        if path == "/api/search/settings":
-            updated = update_search_settings(
-                auto_search_enabled=body.get("auto_search_enabled"),
-                auto_search_cooldown_minutes=body.get("auto_search_cooldown_minutes"),
-                linkedin_hours=body.get("linkedin_hours"),
-                enabled_sources=body.get("enabled_sources"),
-            )
-            self._send_json({"ok": True, "settings": updated})
-            return
-
-        if path == "/api/search/run":
-            ok, msg = start_search_run(
-                trigger="manual",
-                sources=body.get("sources"),
-                linkedin_hours=body.get("linkedin_hours"),
-            )
+        if path == "/api/run":
+            ok, msg = _launch_pipeline_bg()
             self._send_json({"ok": ok, "message": msg}, status=200 if ok else 409)
+            return
+
+        if path == "/api/config":
+            cfg = save_config(body)
+            self._send_json({"ok": True, "config": cfg})
+            return
+
+        m_apply = re.match(r"^/api/jobs/(\d+)/apply$", path)
+        if m_apply:
+            rowid = int(m_apply.group(1))
+            status = str(body.get("status") or "").strip()
+            try:
+                changed = update_apply_status(rowid, status, db_path=DB_PATH)
+                self._send_json({"ok": changed}, status=200 if changed else 404)
+            except ValueError as exc:
+                self._send_json({"ok": False, "message": str(exc)}, status=400)
+            return
+
+        m_ref = re.match(r"^/api/jobs/(\d+)/referral$", path)
+        if m_ref:
+            rowid = int(m_ref.group(1))
+            try:
+                changed = update_referral_tracking(
+                    rowid,
+                    referral_status=body.get("referral_status"),
+                    referral_contact=body.get("referral_contact"),
+                    referral_notes=body.get("referral_notes"),
+                    db_path=DB_PATH,
+                )
+                self._send_json({"ok": changed}, status=200 if changed else 404)
+            except ValueError as exc:
+                self._send_json({"ok": False, "message": str(exc)}, status=400)
+            return
+
+        m_tailor = re.match(r"^/api/jobs/(\d+)/tailor$", path)
+        if m_tailor:
+            ok, msg = _launch_single_tailor_bg(int(m_tailor.group(1)))
+            self._send_json({"ok": ok, "message": msg})
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="ApplyPilot Simple 5-Step Job Helper UI")
+    parser = argparse.ArgumentParser(description="ApplyPilot Automated Job Feed UI")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8501)
     parser.add_argument("--no-browser", action="store_true")
@@ -458,14 +583,14 @@ def main(argv: list[str] | None = None) -> int:
 
     url = f"http://{args.host}:{args.port}/"
     try:
-        server = ThreadingHTTPServer((args.host, args.port), SimpleJobHelperHandler)
+        server = ThreadingHTTPServer((args.host, args.port), AutoJobsUIHandler)
     except OSError:
-        print(f"Simple 5-Step Job Helper UI is already running at {url}")
+        print(f"ApplyPilot Auto Jobs UI is already running at {url}")
         if not args.no_browser:
             webbrowser.open(url)
         return 0
 
-    print(f"Simple 5-Step Job Helper UI running at {url} (Ctrl+C to stop)")
+    print(f"ApplyPilot Auto Jobs UI running at {url} (Ctrl+C to stop)")
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
