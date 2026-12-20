@@ -5,6 +5,8 @@ and exports to PDF using headless Chromium via Playwright.
 """
 
 import logging
+import os
+import re
 from pathlib import Path
 
 from applypilot.config import TAILORED_DIR
