@@ -50,6 +50,8 @@ def _scrape_greenhouse(employer_key: str, emp: dict, accept_locs: list[str], rej
     if is_exc or is_company_excluded(slug)[0]:
         return []
     api_url = emp.get("api_url") or f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true"
+    if "content=true" not in api_url:
+        api_url += ("&" if "?" in api_url else "?") + "content=true"
 
     try:
         with httpx.Client(headers=HEADERS, timeout=6) as client:

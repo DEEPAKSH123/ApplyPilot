@@ -71,7 +71,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_rate_per_run": 25,
     "linkedin_hours": 24,
     "rate_pace_seconds": 4.2,
-    "enabled_sources": ["ats", "workday", "linkedin"],
+    "max_mega_boards": 220,
+    "enabled_sources": ["mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin"],
 }
 
 # Strict title exclusions (matches Deepak's 0-4 YOE backend target)
@@ -272,7 +273,7 @@ def save_config(updates: dict[str, Any]) -> dict[str, Any]:
         if key in updates and updates[key] is not None:
             cfg[key] = int(updates[key])
     if "enabled_sources" in updates and isinstance(updates["enabled_sources"], list):
-        valid = [s for s in updates["enabled_sources"] if s in ("ats", "workday", "linkedin", "indeed")]
+        valid = [s for s in updates["enabled_sources"] if s in ("mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin", "indeed")]
         if valid:
             cfg["enabled_sources"] = valid
     cfg["tailor_threshold"] = max(5, min(int(cfg["tailor_threshold"]), 10))
@@ -387,11 +388,13 @@ def check_strict_guardrails(
     loc = (location or "").strip().lower()
     if not loc:
         return False, "missing_location"
-    if "india" not in loc:
+    # Use word boundary so "Indiana" never matches "India"
+    has_india = bool(re.search(r"\bindia\b", loc))
+    if not has_india:
         for bad in BAD_LOCATION_PATTERNS:
             if bad in loc:
                 return False, f"restricted_location:{bad}"
-    if not any(ok in loc for ok in GOOD_LOCATION_PATTERNS):
+    if not any(bool(re.search(rf"\b{re.escape(ok)}\b", loc)) for ok in GOOD_LOCATION_PATTERNS):
         return False, f"non_target_location:{loc[:30]}"
 
     if description:
@@ -452,13 +455,27 @@ def scan_sources(enabled_sources: list[str], linkedin_hours: int, logger: loggin
     for src in enabled_sources:
         t0 = time.monotonic()
         try:
-            if src == "ats":
+            if src == "mega_ats":
+                from applypilot.multi_agent.ats_mega_scanner import run_mega_ats_discovery
+                cfg = get_config()
+                out = run_mega_ats_discovery(max_boards=int(cfg.get("max_mega_boards") or 220), workers=12, max_days=int(cfg.get("max_age_days") or 7))
+                found, new = int(out.get("found") or 0), int(out.get("new") or 0)
+            elif src == "hn_hiring":
+                from applypilot.multi_agent.ats_mega_scanner import scan_hn_whos_hiring
+                out = scan_hn_whos_hiring(max_comments=200)
+                found, new = int(out.get("found") or 0), int(out.get("new") or 0)
+            elif src == "remote_boards":
+                from applypilot.multi_agent.ats_mega_scanner import scan_remote_json_feeds
+                out = scan_remote_json_feeds(max_days=7)
+                found, new = int(out.get("found") or 0), int(out.get("new") or 0)
+            elif src == "ats":
                 from applypilot.discovery.ats import run_ats_discovery
                 out = run_ats_discovery(workers=4)
                 found, new = int(out.get("found") or 0), int(out.get("new") or 0)
             elif src == "workday":
                 from applypilot.discovery.workday import run_workday_discovery
-                out = run_workday_discovery(workers=4)
+                # workers=1 prevents Workday HTTP 429 bursts
+                out = run_workday_discovery(workers=1)
                 found, new = int(out.get("found") or 0), int(out.get("new") or 0)
             elif src == "linkedin":
                 from applypilot.networking.linkedin import scan_linkedin_incognito_recent_jobs
@@ -586,6 +603,18 @@ def fetch_job_description_http(url: str, company: str = "", client: httpx.Client
                 text = "\n\n".join(p for p in parts if p).strip()
                 if len(text) >= 120:
                     return text[:12000]
+
+        # 3b. Ashby API
+        m_ash = re.search(r"jobs\.ashbyhq\.com/([^/]+)/([a-f0-9-]+)", url, re.I)
+        if m_ash:
+            slug, jid = m_ash.group(1), m_ash.group(2)
+            r = http.get(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+            if r.status_code == 200:
+                for j in (r.json().get("jobs") or []):
+                    if str(j.get("id")) == jid:
+                        text = (j.get("descriptionPlain") or strip_html_clean(j.get("descriptionHtml") or "")).strip()
+                        if len(text) >= 120:
+                            return text[:12000]
 
         # 4. Generic HTML JSON-LD JobPosting fallback (works on Workday/Ashby/LinkedIn guest/career sites)
         if "linkedin.com" in host:

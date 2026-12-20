@@ -44,6 +44,7 @@ from applypilot.multi_agent.auto_pipeline import (
     update_referral_tracking,
 )
 from applypilot.multi_agent.contracts import load_json_safe
+from applypilot.multi_agent.link_checker import check_job_link
 
 load_env()
 
@@ -210,6 +211,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <section class="card" id="statusCard" style="display:none;"></section>
 
   <section class="card" id="jobsSection">
+    <div style="background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
+      <div class="row" style="gap:8px;">
+        <input type="text" id="pasteUrl" placeholder="Paste any job link (Greenhouse, Lever, Ashby, LinkedIn, career site)..." style="flex:1;min-width:260px;" />
+        <button class="btn small" onclick="const e=document.getElementById('pasteJdWrap'); e.style.display=e.style.display==='none'?'block':'none';">+ Paste JD</button>
+        <button class="btn primary small" id="btnCheckLink" onclick="checkLinkNow()">Check Fit &amp; Tailor</button>
+      </div>
+      <div id="pasteJdWrap" style="display:none;margin-top:8px;">
+        <textarea id="pasteJd" placeholder="Optional: paste JD text if the website blocks automated reading..." style="width:100%;min-height:68px;background:#161b22;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px;"></textarea>
+      </div>
+      <div id="checkLinkResult" style="display:none;margin-top:10px;"></div>
+    </div>
     <div class="row" style="justify-content:space-between;margin-bottom:10px;">
       <div class="row" id="filterPills">
         <button class="btn small primary" data-view="all" onclick="setView('all')">All Recent</button>
@@ -313,6 +325,55 @@ async function runNow() {
   const res = await api('/api/run', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
   toast(res.data.message || 'Started', !res.ok);
   await loadStatus();
+}
+async function checkLinkNow() {
+  const url = (document.getElementById('pasteUrl')?.value || '').trim();
+  const jd = (document.getElementById('pasteJd')?.value || '').trim();
+  if (!url) { toast('Paste a job URL first', true); return; }
+  const btn = document.getElementById('btnCheckLink');
+  btn.disabled = true; btn.textContent = 'Checking...';
+  const box = document.getElementById('checkLinkResult');
+  box.style.display = 'block';
+  box.innerHTML = `<span class="sub">Reading JD, rating /10, tailoring PDF if good fit, and checking warm LinkedIn matches...</span>`;
+  try {
+    const res = await api('/api/jobs/check_link', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ url, pasted_jd: jd })
+    });
+    const d = res.data || {};
+    if (d.status === 'needs_jd') {
+      document.getElementById('pasteJdWrap').style.display = 'block';
+      box.innerHTML = `<span class="badge b-maybe">JD Blocked</span> <span class="sub">${esc(d.message)}</span>`;
+      return;
+    }
+    if (!res.ok || d.status !== 'ok') {
+      box.innerHTML = `<span class="badge b-bad">Error</span> <span class="sub">${esc(d.message || 'Could not check link')}</span>`;
+      return;
+    }
+    const cls = d.fit_score >= 7 ? 'b-good' : (d.fit_score >= 5 ? 'b-maybe' : 'b-bad');
+    const warm = (d.warm_connections || []).map(w =>
+      `<a class="chip" style="border-color:rgba(63,185,80,.5);color:var(--green);" href="${esc(w.profile_url)}" target="_blank" rel="noopener noreferrer">Warm: ${esc(w.person_name)} (${esc(w.msg_status)})</a>`
+    ).join('');
+    box.innerHTML = `
+      <div class="row" style="justify-content:space-between;align-items:flex-start;">
+        <div>
+          <strong>${esc(d.title)}</strong> <span class="sub">@ ${esc(d.company)}${d.location ? ' • ' + esc(d.location) : ''}</span>
+          <span class="badge ${cls}" style="margin-left:6px;">${esc(d.fit_score)}/10 &bull; ${esc(d.verdict)}</span>
+          <div class="sub" style="margin-top:4px;">${esc(d.reason)}</div>
+          <div class="sub" style="margin-top:3px;">${esc(d.tailor_note || '')}</div>
+          ${warm ? `<div style="margin-top:4px;"><span class="sub"><b>Already accepted your request here:</b> </span>${warm}</div>` : ''}
+        </div>
+        <div class="row">
+          ${d.has_pdf ? `<a class="btn small primary" href="${esc(d.resume_url)}" target="_blank" rel="noopener noreferrer">Open PDF</a>` : ''}
+          <a class="btn small" href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">Open Job</a>
+          <a class="btn small" href="${esc(d.linkedin_people_url)}" target="_blank" rel="noopener noreferrer">People</a>
+          <button class="btn small" onclick="copyMsg('${encAttr(d.referral_message)}')">Copy Msg</button>
+        </div>
+      </div>`;
+    await loadJobs();
+  } finally {
+    btn.disabled = false; btn.textContent = 'Check Fit & Tailor';
+  }
 }
 async function setApply(rowid, status) {
   const res = await api(`/api/jobs/${rowid}/apply`, {
@@ -696,6 +757,15 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         body = self._read_json_body()
+
+        if path == "/api/jobs/check_link":
+            url = str(body.get("url") or "").strip()
+            pasted_jd = str(body.get("pasted_jd") or "")
+            thr = int(get_config()["tailor_threshold"])
+            res = check_job_link(url, pasted_jd=pasted_jd, threshold=thr, auto_tailor=True, use_llm=True, db_path=DB_PATH)
+            code = 200 if res.get("status") in ("ok", "needs_jd") else 400
+            self._send_json(res, status=code)
+            return
 
         if path == "/api/run":
             ok, msg = _launch_pipeline_bg()

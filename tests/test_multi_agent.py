@@ -21,9 +21,11 @@ from applypilot.multi_agent import (
     agent_outreach_critic,
     agent_outreach_optimizer,
     agent_scout,
+    ats_mega_scanner,
     auto_pipeline,
     contracts,
     lifecycle_db,
+    link_checker,
     orchestrator,
     simple_search,
     ui_server,
@@ -57,7 +59,8 @@ def _create_sample_db(db_path: Path) -> None:
             referral_status TEXT,
             ignore_reason TEXT,
             score_reasoning TEXT,
-            scored_at TEXT
+            scored_at TEXT,
+            detail_scraped_at TEXT
         )
         """
     )
@@ -91,7 +94,7 @@ def _create_sample_db(db_path: Path) -> None:
         ("https://referral-community.kadegree.in/openings/99", "https://referral-community.kadegree.in/openings/99", "Backend Software Engineer", "ScaleUp", "Bengaluru, India", "kadegree_community", "2026-12-19T14:00:00+00:00", 8, "Go, Redis, Kafka distributed systems. 1-3 yrs.", "Go, Redis, Kafka distributed systems. 1-3 yrs.", None, None, None, None, 15, '["Go", "Redis"]', "go_backend", "referral"),
     ]
     conn.executemany(
-        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)",
+        "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)",
         rows,
     )
     conn.execute(
@@ -296,6 +299,7 @@ class MultiAgentPipelineTests(unittest.TestCase):
             ("Associate Backend Engineer", "Remote, United Kingdom"),
             ("Site Reliability Engineer (1 to 3 Years)", "Pune, India"),
             ("Finance Systems Functional SME", "Bengaluru, India"),
+            ("Software Engineer", "South Bend, Indiana"),
         ):
             ok_bad, _ = auto_pipeline.check_strict_guardrails(bad_t, "Corp", bad_l, "https://example.com/j")
             self.assertFalse(ok_bad, f"Expected reject for {bad_t} / {bad_l}")
@@ -378,6 +382,51 @@ class MultiAgentPipelineTests(unittest.TestCase):
         self.assertEqual(riya["personalized_msg"], "Custom edited message to Riya")
         self.assertEqual(riya["matched_job_title"], "Backend Engineer (Java/Go)")
         conn.close()
+
+    def test_mega_ats_selection_and_link_checker_warm_match(self) -> None:
+        import time
+        boards = [
+            {"ats": "greenhouse", "slug": "deadco", "company_name": "DeadCo", "open_jobs": "50"},
+            {"ats": "ashby", "slug": "razorpay", "company_name": "Razorpay", "open_jobs": "10"},
+            {"ats": "greenhouse", "slug": "bigactive", "company_name": "BigActive", "open_jobs": "100"},
+        ]
+        health = {
+            "greenhouse:deadco": {"status": "dead_404", "ts": time.time(), "matches": 0},
+            "greenhouse:bigactive": {"status": "active_match", "ts": time.time(), "matches": 3},
+        }
+        picked = ats_mega_scanner._select_boards(boards, health, max_boards=10)
+        picked_slugs = [p["slug"] for p in picked]
+        self.assertNotIn("deadco", picked_slugs)
+        self.assertEqual(picked_slugs[0], "bigactive")
+        self.assertIn("razorpay", picked_slugs)
+
+        # Seed a warm accepted connection at Stripe
+        acc = accepted_followup.get_conn(self.db_path)
+        accepted_followup.save_accepted_connections(
+            acc,
+            [{"name": "Nitish K", "href": "https://www.linkedin.com/in/nitish-k", "occupation": "SWE at Stripe", "connectedTime": "Connected 2 days ago"}],
+            max_days=24,
+            use_llm=False,
+        )
+        acc.close()
+
+        with patch.object(
+            link_checker,
+            "_fetch_structured_meta",
+            return_value={"title": "Backend Engineer (Go/Java)", "company": "Stripe", "location": "Bengaluru, India", "full_description": ""},
+        ):
+            res = link_checker.check_job_link(
+                "https://boards.greenhouse.io/stripe/jobs/99999",
+                pasted_jd="Build distributed Go, Java, Spring Boot, Kafka, Redis microservices for payments. 1-3 years experience.",
+                threshold=7,
+                auto_tailor=False,
+                use_llm=False,
+                db_path=self.db_path,
+            )
+        self.assertEqual(res["status"], "ok")
+        self.assertGreaterEqual(res["fit_score"], 7)
+        self.assertEqual(len(res["warm_connections"]), 1)
+        self.assertEqual(res["warm_connections"][0]["person_name"], "Nitish K")
 
     def test_ui_server_endpoints(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.AutoJobsUIHandler)
