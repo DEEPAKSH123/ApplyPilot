@@ -99,6 +99,18 @@ def _load_priority_names() -> set[str]:
                     names.add(slug)
         except Exception:
             pass
+    # Include curated Huntr Hidden Job Market (non-LinkedIn) direct ATS employers
+    huntr_file = MULTI_AGENT_DIR / "huntr_hidden_market.json"
+    if huntr_file.is_file():
+        try:
+            import json
+            hd = json.loads(huntr_file.read_text(encoding="utf-8"))
+            for item in hd.get("curated_employers") or []:
+                slug = re.sub(r"[^a-z0-9]+", "", str(item.get("employer") or "").lower())
+                if len(slug) >= 3:
+                    names.add(slug)
+        except Exception:
+            pass
     return names
 
 

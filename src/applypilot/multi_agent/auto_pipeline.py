@@ -72,7 +72,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "linkedin_hours": 24,
     "rate_pace_seconds": 4.2,
     "max_mega_boards": 500,
-    "enabled_sources": ["yc_startups", "mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin"],
+    "enabled_sources": ["funding_news", "yc_startups", "mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin"],
 }
 
 # Strict title exclusions (matches Deepak's 0-4 YOE backend target)
@@ -273,7 +273,7 @@ def save_config(updates: dict[str, Any]) -> dict[str, Any]:
         if key in updates and updates[key] is not None:
             cfg[key] = int(updates[key])
     if "enabled_sources" in updates and isinstance(updates["enabled_sources"], list):
-        valid = [s for s in updates["enabled_sources"] if s in ("yc_startups", "mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin", "indeed")]
+        valid = [s for s in updates["enabled_sources"] if s in ("funding_news", "yc_startups", "mega_ats", "hn_hiring", "remote_boards", "ats", "workday", "linkedin", "indeed")]
         if valid:
             cfg["enabled_sources"] = valid
     cfg["tailor_threshold"] = max(5, min(int(cfg["tailor_threshold"]), 10))
@@ -455,7 +455,11 @@ def scan_sources(enabled_sources: list[str], linkedin_hours: int, logger: loggin
     for src in enabled_sources:
         t0 = time.monotonic()
         try:
-            if src == "yc_startups":
+            if src == "funding_news":
+                from applypilot.multi_agent.seed_funding_scanner import run_seed_funding_scan
+                out = run_seed_funding_scan(max_age_days=14, use_llm=False)
+                found, new = int(out.get("found") or 0), int(out.get("new") or 0)
+            elif src == "yc_startups":
                 from applypilot.multi_agent.yc_scanner import run_yc_india_scan
                 out = run_yc_india_scan(probe_ats=True, max_days=int(get_config().get("max_age_days") or 7))
                 found, new = int(out.get("found") or 0), int(out.get("new") or 0)
@@ -1019,6 +1023,7 @@ def list_pipeline_jobs(
                 SUM(CASE WHEN lower(COALESCE(j.apply_status, '')) NOT IN ('applied', 'ignored', 'skipped') AND length(trim(COALESCE(j.applied_at, ''))) = 0 AND COALESCE(j.fit_score, 0) >= ? THEN 1 ELSE 0 END) AS good_fit,
                 SUM(CASE WHEN lower(COALESCE(j.apply_status, '')) NOT IN ('applied', 'ignored', 'skipped') AND length(trim(COALESCE(j.applied_at, ''))) = 0 AND length(trim(COALESCE(j.tailored_resume_path, ''))) > 0 THEN 1 ELSE 0 END) AS pdf_ready,
                 SUM(CASE WHEN lower(COALESCE(j.apply_status, '')) = 'applied' OR length(trim(COALESCE(j.applied_at, ''))) > 0 THEN 1 ELSE 0 END) AS applied,
+                SUM(CASE WHEN lower(COALESCE(j.apply_status, '')) NOT IN ('applied', 'ignored', 'skipped') AND length(trim(COALESCE(j.applied_at, ''))) = 0 AND j.num_applicants IS NOT NULL AND j.num_applicants <= 10 THEN 1 ELSE 0 END) AS under_10,
                 SUM(CASE WHEN COALESCE(d.referral_status, j.referral_status, 'not_asked') IN ('dm_sent', 'replied', 'referred') THEN 1 ELSE 0 END) AS referrals_asked
             FROM jobs j
             LEFT JOIN job_rating_details d ON d.job_rowid = j.rowid
@@ -1038,6 +1043,8 @@ def list_pipeline_jobs(
                 params.append(threshold)
             elif view == "pdf_ready":
                 clauses.append("length(trim(COALESCE(j.tailored_resume_path, ''))) > 0")
+            elif view == "under_10":
+                clauses.append("j.num_applicants IS NOT NULL AND j.num_applicants <= 10")
             elif view == "hide_bad":
                 clauses.append("(j.fit_score IS NULL OR j.fit_score = 0 OR j.fit_score >= 5)")
 
@@ -1062,7 +1069,11 @@ def list_pipeline_jobs(
             FROM jobs j
             LEFT JOIN job_rating_details d ON d.job_rowid = j.rowid
             WHERE {' AND '.join(clauses)}
-            ORDER BY COALESCE(j.fit_score, 0) DESC, COALESCE(j.discovered_at, '') DESC, j.rowid DESC
+            ORDER BY
+                CASE WHEN j.num_applicants IS NOT NULL AND j.num_applicants <= 10 THEN 0 ELSE 1 END,
+                COALESCE(j.fit_score, 0) DESC,
+                COALESCE(j.discovered_at, '') DESC,
+                j.rowid DESC
             LIMIT ?
             """,
             params,
@@ -1130,6 +1141,7 @@ def list_pipeline_jobs(
             "recent": int(summary["recent"] or 0),
             "good_fit": int(summary["good_fit"] or 0),
             "pdf_ready": int(summary["pdf_ready"] or 0),
+            "under_10": int(summary["under_10"] or 0),
             "applied": int(summary["applied"] or 0),
             "referrals_asked": int(summary["referrals_asked"] or 0),
         },

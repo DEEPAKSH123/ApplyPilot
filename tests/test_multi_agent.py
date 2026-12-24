@@ -485,7 +485,48 @@ class MultiAgentPipelineTests(unittest.TestCase):
             # Stable sort puts JD matches (Kafka, MySQL) first without duplicating header stack
             self.assertIn("Kafka, MySQL, Java", out)
             self.assertIn(r"\textbf{Keywords:} Idempotency", out)
+            self.assertIn(r"\DisableLigatures", out)
+            self.assertIn(r"reducing up to \textbf{60\%}", out)
             self.assertNotIn("Kubernetes", out)
+
+    def test_seed_funding_scanner_and_noise_filter(self) -> None:
+        from applypilot.multi_agent import seed_funding_scanner
+
+        self.assertTrue(accepted_followup.is_likely_student_or_noise("B.E. CSE Student at RVCE", "RVCE"))
+        self.assertTrue(accepted_followup.is_likely_student_or_noise("Volunteer", "GDG On Campus R V University"))
+        self.assertTrue(accepted_followup.is_likely_student_or_noise("", ""))
+        self.assertFalse(accepted_followup.is_likely_student_or_noise("SDE II @ Stripe | Java | Kafka", "Stripe"))
+
+        # Noise vs real seed raise
+        self.assertIsNone(seed_funding_scanner._heuristic_extract("Acme VC closes $200M fund for India startups", ""))
+        self.assertIsNone(seed_funding_scanner._heuristic_extract("BigCo raises $80M Series B round", ""))
+        self.assertIsNone(seed_funding_scanner._heuristic_extract("Meesho raises $50M seed round", ""))
+        parsed = seed_funding_scanner._heuristic_extract("PayNova raises $3.5M seed round to build instant B2B ledger APIs", "")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], "PayNova")
+        self.assertEqual(parsed[1], "Seed")
+        self.assertEqual(parsed[2], "$3.5M")
+
+        conn = seed_funding_scanner.get_db_conn(self.db_path)
+        stats = seed_funding_scanner.save_funding_leads(
+            conn,
+            [{"feed": "inc42", "title": "PayNova raises $3.5M seed round to build ledger APIs", "url": "https://example.com/p", "summary": "Fintech ledger", "published_at": "2026-12-23T10:00:00+00:00"}],
+            use_llm=False,
+        )
+        self.assertEqual(stats["new_leads"], 1)
+        seed_funding_scanner.update_funding_lead("paynova", outreach_status="sent", contact_email="cto@paynova.io", email_body="custom body", db_path=self.db_path)
+        # Re-sync must preserve custom email body & sent status
+        seed_funding_scanner.save_funding_leads(
+            conn,
+            [{"feed": "inc42", "title": "PayNova raises $3.5M seed round to build ledger APIs", "url": "https://example.com/p", "summary": "Fintech ledger", "published_at": "2026-12-23T10:00:00+00:00"}],
+            use_llm=False,
+        )
+        listing = seed_funding_scanner.list_funding_leads(self.db_path)
+        self.assertEqual(listing["summary"]["sent"], 1)
+        self.assertEqual(listing["items"][0]["email_body"], "custom body")
+        self.assertTrue(bool(listing["items"][0]["followup_due_at"]))
+        self.assertIn("cto%40paynova.io", listing["items"][0]["gmail_compose_url"])
+        conn.close()
 
     def test_tailor_page_helpers_and_guards(self) -> None:
         from applypilot.multi_agent import resume_tailor_page
@@ -542,7 +583,13 @@ class MultiAgentPipelineTests(unittest.TestCase):
                 self.assertIn("Applied &amp; Tracked", html)
                 self.assertIn("LinkedIn Accepted (Last 24 Days)", html)
                 self.assertIn("YC India Startups Hiring", html)
+                self.assertIn("Seed &amp; Early Funding News", html)
+                self.assertIn("Hide students/blank", html)
+                self.assertIn("&le;10 App", html)
                 self.assertNotIn("window.open(", html)
+
+                fund_resp = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/funding").read().decode("utf-8"))
+                self.assertIn("summary", fund_resp)
 
                 status = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status").read().decode("utf-8"))
                 self.assertIn("config", status)

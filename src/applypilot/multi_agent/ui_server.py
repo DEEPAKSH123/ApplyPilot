@@ -50,6 +50,11 @@ from applypilot.multi_agent.resume_tailor_page import (
     generate_tailored_from_input,
     load_saved_tailored,
 )
+from applypilot.multi_agent.seed_funding_scanner import (
+    list_funding_leads,
+    run_seed_funding_scan,
+    update_funding_lead,
+)
 from applypilot.scoring.jit_tailor import list_recent_tailored, recompile_custom_tex
 from applypilot.multi_agent.yc_scanner import (
     list_yc_companies,
@@ -68,6 +73,9 @@ _LAST_SYNC_RESULT: dict[str, Any] = {}
 _YC_LOCK = threading.Lock()
 _IS_SYNCING_YC = False
 _LAST_YC_RESULT: dict[str, Any] = {}
+_FUND_LOCK = threading.Lock()
+_IS_SYNCING_FUND = False
+_LAST_FUND_RESULT: dict[str, Any] = {}
 
 
 def _read_log_tail(max_lines: int = 45) -> str:
@@ -175,6 +183,27 @@ def _launch_yc_sync_bg() -> tuple[bool, str]:
     return True, "Scanning YC India hiring startups + probing ATS boards..."
 
 
+def _launch_funding_sync_bg() -> tuple[bool, str]:
+    global _IS_SYNCING_FUND, _LAST_FUND_RESULT
+    with _FUND_LOCK:
+        if _IS_SYNCING_FUND:
+            return False, "Seed funding scan is already running."
+        _IS_SYNCING_FUND = True
+
+    def _runner() -> None:
+        global _IS_SYNCING_FUND, _LAST_FUND_RESULT
+        try:
+            _LAST_FUND_RESULT = run_seed_funding_scan(max_age_days=14, use_llm=False)
+        except Exception as exc:
+            _LAST_FUND_RESULT = {"status": "error", "message": str(exc)}
+        finally:
+            with _FUND_LOCK:
+                _IS_SYNCING_FUND = False
+
+    threading.Thread(target=_runner, daemon=True, name="funding-sync-bg").start()
+    return True, "Scanning India/Bengaluru seed & Series A funding RSS feeds..."
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -270,6 +299,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row">
         <div class="row" id="filterPills">
           <button class="btn small primary" data-view="all" onclick="setView('all')">All Unapplied</button>
+          <button class="btn small" data-view="under_10" onclick="setView('under_10')">&#9889; &le;10 App</button>
           <button class="btn small" data-view="good_fit" onclick="setView('good_fit')">Good Fit</button>
           <button class="btn small" data-view="pdf_ready" onclick="setView('pdf_ready')">PDF Ready</button>
           <button class="btn small" data-view="hide_bad" onclick="setView('hide_bad')">Hide Not-a-Fit</button>
@@ -297,6 +327,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="sub" id="accStatusLine">Loading...</div>
       </div>
       <div class="row">
+        <label class="sub" style="display:flex;align-items:center;gap:4px;"><input type="checkbox" id="accHideNoise" checked onchange="loadAccepted()" /> Hide students/blank</label>
         <select id="accFilter" onchange="loadAccepted()">
           <option value="pending">Pending DM</option>
           <option value="sent">DM Sent</option>
@@ -334,6 +365,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="table-wrap" id="ycWrap"></div>
   </section>
+
+  <!-- 5. SEED FUNDING STARTUPS (DIRECT FOUNDER EMAILS + 4-DAY FOLLOW-UPS) -->
+  <section class="card" id="secFunding">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <div>
+        <h2>5. Seed &amp; Early Funding News (Direct tldr; Emails + Follow-ups)</h2>
+        <div class="sub" id="fundStatusLine">Loading...</div>
+      </div>
+      <div class="row">
+        <input type="text" id="fundQuery" placeholder="Filter startup, round..." oninput="clearTimeout(window._fd); window._fd=setTimeout(loadFunding, 200)" style="min-width:170px;" />
+        <select id="fundFilter" onchange="loadFunding()">
+          <option value="">All Funding Leads</option>
+          <option value="followup_due">Follow-up Due Now</option>
+          <option value="new">New / Ready</option>
+          <option value="sent">Sent</option>
+          <option value="followed_up">Followed Up</option>
+          <option value="replied">Replied</option>
+          <option value="interview">Interview</option>
+        </select>
+        <button class="btn small" id="btnToggleFund" onclick="SHOW_ALL_FUND=!SHOW_ALL_FUND; renderFunding()">Show all</button>
+        <button class="btn primary small" id="btnSyncFund" onclick="syncFundingNow()">Sync Funding</button>
+      </div>
+    </div>
+    <div class="table-wrap" id="fundWrap"></div>
+  </section>
 </main>
 <div class="toast" id="toast"></div>
 
@@ -343,11 +399,13 @@ let JOBS = null;
 let APPLIED = null;
 let ACCEPTED = null;
 let YC = null;
+let FUND = null;
 let VIEW = 'all';
 let SHOW_LOG = false;
 let SHOW_ALL_APPLIED = false;
 let SHOW_ALL_ACC = false;
 let SHOW_ALL_YC = false;
+let SHOW_ALL_FUND = false;
 let _deb = null;
 
 function esc(s) {
@@ -537,7 +595,8 @@ async function loadApplied() {
 }
 async function loadAccepted() {
   const st = document.getElementById('accFilter')?.value ?? 'pending';
-  const res = await api('/api/accepted?days=24&status=' + encodeURIComponent(st));
+  const hide = document.getElementById('accHideNoise')?.checked ? '1' : '0';
+  const res = await api('/api/accepted?days=24&status=' + encodeURIComponent(st) + '&hide_noise=' + hide);
   if (res.ok) { ACCEPTED = res.data; renderKpis(); renderAccepted(); }
 }
 async function loadYc() {
@@ -546,21 +605,46 @@ async function loadYc() {
   const res = await api('/api/yc?query=' + encodeURIComponent(q) + '&status=' + encodeURIComponent(st));
   if (res.ok) { YC = res.data; renderKpis(); renderYc(); }
 }
+async function syncFundingNow() {
+  const res = await api('/api/funding/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+  toast(res.data.message || 'Scanning funding...', !res.ok);
+  await loadFunding();
+}
+async function saveFunding(ckey, statusVal, emailId, bodyId, fuId) {
+  const contact_email = emailId ? (document.getElementById(emailId)?.value ?? null) : null;
+  const email_body = bodyId ? (document.getElementById(bodyId)?.value ?? null) : null;
+  const followup_msg = fuId ? (document.getElementById(fuId)?.value ?? null) : null;
+  const res = await api('/api/funding/update', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ company_key: ckey, outreach_status: statusVal, contact_email, email_body, followup_msg })
+  });
+  toast(res.ok ? (statusVal === 'sent' ? 'Marked Sent (follow-up auto-set +4d)' : 'Saved') : 'Save failed', !res.ok);
+  if (res.ok && statusVal) loadFunding();
+}
+async function loadFunding() {
+  const q = document.getElementById('fundQuery')?.value || '';
+  const st = document.getElementById('fundFilter')?.value ?? '';
+  const res = await api('/api/funding?query=' + encodeURIComponent(q) + '&status=' + encodeURIComponent(st));
+  if (res.ok) { FUND = res.data; renderKpis(); renderFunding(); }
+}
 async function refresh() {
-  await Promise.all([loadStatus(), loadJobs(), loadApplied(), loadAccepted(), loadYc()]);
+  await Promise.all([loadStatus(), loadJobs(), loadApplied(), loadAccepted(), loadYc(), loadFunding()]);
 }
 
 function renderKpis() {
   const jsum = JOBS?.summary || {};
   const asum = ACCEPTED?.summary || {};
   const ysum = YC?.summary || {};
+  const fsum = FUND?.summary || {};
+  const dueTotal = Number(fsum.followup_due || 0) + Number(asum.followup_due || 0);
   const thr = STATE?.config?.tailor_threshold || 7;
   document.getElementById('kpiRow').innerHTML = `
     <a class="kpi" href="#secJobs"><div class="sub">To Apply (&le;7d)</div><div class="n">${esc(jsum.recent || 0)}</div></a>
+    <a class="kpi" href="#secJobs" onclick="setView('under_10')"><div class="sub">&le;10 Applicants</div><div class="n" style="color:var(--green);">${esc(jsum.under_10 || 0)}</div></a>
     <a class="kpi" href="#secJobs"><div class="sub">Good Fit (&ge;${esc(thr)})</div><div class="n" style="color:var(--green);">${esc(jsum.good_fit || 0)}</div></a>
-    <a class="kpi" href="#secJobs"><div class="sub">PDF Ready</div><div class="n" style="color:var(--accent);">${esc(jsum.pdf_ready || 0)}</div></a>
     <a class="kpi" href="#secApplied"><div class="sub">Applied &amp; Tracked</div><div class="n" style="color:var(--violet);">${esc(jsum.applied || 0)}</div></a>
-    <a class="kpi" href="#secAccepted"><div class="sub">Accepted Pending DM</div><div class="n" style="color:var(--amber);">${esc(asum.pending || 0)}</div></a>
+    <a class="kpi" href="#secFunding"><div class="sub">Follow-ups Due</div><div class="n" style="color:${dueTotal>0?'var(--red)':'var(--amber)'};">${esc(dueTotal)}</div></a>
+    <a class="kpi" href="#secFunding"><div class="sub">Seed Funding Leads</div><div class="n" style="color:var(--accent);">${esc(fsum.total || 0)}</div></a>
     <a class="kpi" href="#secYc"><div class="sub">YC India Startups</div><div class="n">${esc(ysum.total || 0)}</div></a>
   `;
 }
@@ -639,7 +723,7 @@ function renderJobs() {
       <td>
         <a href="${esc(j.url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(j.title)}</strong></a>
         <div class="sub">${esc(j.company || '-')} &bull; ${esc(j.location || '-')}</div>
-        <div class="sub">${esc(j.strategy || '')} &bull; ${esc(shortDate(j.discovered_at))}${j.num_applicants != null ? ` &bull; ${esc(j.num_applicants)} app` : ''}</div>
+        <div class="sub">${esc(j.strategy || '')} &bull; ${esc(shortDate(j.discovered_at))}${j.num_applicants != null ? ` &bull; ${j.num_applicants <= 10 ? `<span class="badge b-ok">&#9889; ${esc(j.num_applicants)} app</span>` : `${esc(j.num_applicants)} app`}` : ''}</div>
       </td>
       <td>${fitHtml}</td>
       <td>${pdfHtml}</td>
@@ -707,7 +791,7 @@ function renderAccepted() {
   const last = data.last_sync || {};
   const info = last.status === 'ok'
     ? `Synced ${last.scraped ?? 0} → ${last.kept_within_days ?? 0} within 24d (${last.matched_open_jobs ?? 0} matched to open jobs)`
-    : (last.status === 'error' ? `Sync error: ${last.message}` : `Total: ${sum.total || 0} • Pending: ${sum.pending || 0} • Sent: ${sum.sent || 0} • Replied/Ref: ${sum.positive || 0}`);
+    : (last.status === 'error' ? `Sync error: ${last.message}` : `Total: ${sum.total || 0} • Pending: ${sum.pending || 0} • Sent: ${sum.sent || 0} • Replied/Ref: ${sum.positive || 0}${sum.noise_hidden ? ` • Hidden students/blank: ${sum.noise_hidden}` : ''}`);
   document.getElementById('accStatusLine').textContent = info;
 
   if (!all.length) {
@@ -729,6 +813,8 @@ function renderAccepted() {
     html += `<tr>
       <td>
         <a href="${esc(it.profile_url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(it.person_name)}</strong></a>
+        ${it.is_followup_due ? `<span class="badge b-bad" style="margin-left:5px;">DM DUE</span>` : ''}
+        ${it.headline ? `<div class="sub" style="color:#c9d1d9;">${esc(it.headline.slice(0, 95))}</div>` : ''}
         <div class="sub">${esc(it.connected_label || '')}</div>
         <input class="contact" style="width:175px;" id="${cid}" value="${esc(it.company || '')}" placeholder="Company..." onblur="saveAccepted(decodeURIComponent('${encUrl}'), null, '${mid}', '${cid}')" />
       </td>
@@ -818,11 +904,80 @@ function renderYc() {
   document.getElementById('ycWrap').innerHTML = html;
 }
 
+function renderFunding() {
+  const data = FUND || {};
+  const sum = data.summary || {};
+  const all = data.items || [];
+  const shown = SHOW_ALL_FUND ? all : all.slice(0, 10);
+  const btn = document.getElementById('btnSyncFund');
+  btn.disabled = Boolean(data.is_syncing);
+  btn.textContent = data.is_syncing ? 'Scanning...' : 'Sync Funding';
+  document.getElementById('btnToggleFund').textContent = SHOW_ALL_FUND ? 'Show top 10' : `Show all (${all.length})`;
+  const last = data.last_sync || {};
+  document.getElementById('fundStatusLine').textContent = last.status === 'ok'
+    ? `Scanned ${last.checked_items ?? 0} RSS items → ${last.saved_leads ?? 0} startup raises (+${last.new_leads ?? 0} new) • Follow-ups due: ${sum.followup_due || 0}`
+    : `Total: ${sum.total || 0} • Ready: ${sum.ready || 0} • Sent: ${sum.sent || 0} • Follow-ups due: ${sum.followup_due || 0} (auto +4d after marking Sent)`;
+
+  if (!all.length) {
+    document.getElementById('fundWrap').innerHTML = `<div class="sub" style="padding:8px 0;">No funding leads yet. Click <b>Sync Funding</b> to pull live India/Bengaluru seed &amp; Series A rounds.</div>`;
+    return;
+  }
+  let html = `<table><thead><tr>
+    <th style="min-width:210px;">Startup &amp; Round</th>
+    <th style="min-width:340px;">tldr; Cold Email Draft (Editable)</th>
+    <th style="min-width:170px;">Status &amp; Follow-up</th>
+  </tr></thead><tbody>`;
+  shown.forEach((f, idx) => {
+    const eid = `fe_${idx}`, bid = `fb_${idx}`, fid = `ffu_${idx}`;
+    const kEnc = encAttr(f.company_key);
+    html += `<tr>
+      <td>
+        <strong>${esc(f.company_name)}</strong>
+        ${f.is_followup_due ? `<span class="badge b-bad" style="margin-left:5px;">FOLLOW-UP DUE</span>` : ''}
+        <div style="margin-top:3px;"><span class="badge b-ok">${esc(f.amount ? f.amount + ' ' : '')}${esc(f.round_label || 'Funding')}</span> <span class="sub">${esc(shortDate(f.published_at))}</span></div>
+        <div class="sub" style="margin-top:4px;">${esc((f.one_liner || f.headline || '').slice(0, 140))}</div>
+        <div class="row" style="margin-top:5px;gap:5px;">
+          <a class="btn small" href="${esc(f.article_url)}" target="_blank" rel="noopener noreferrer">News</a>
+          <a class="btn small" href="${esc(f.founder_search_url)}" target="_blank" rel="noopener noreferrer">Find Founders</a>
+          <a class="btn small" href="${esc(f.email_search_url)}" target="_blank" rel="noopener noreferrer">Find Email</a>
+        </div>
+        <input class="contact" style="width:195px;" id="${eid}" value="${esc(f.contact_email || '')}" placeholder="founder@company.com" onblur="saveFunding(decodeURIComponent('${kEnc}'), null, '${eid}', '${bid}', '${fid}')" />
+      </td>
+      <td>
+        <div class="sub" style="margin-bottom:3px;"><b>Subj:</b> ${esc(f.email_subject || '')}</div>
+        <textarea id="${bid}" style="width:100%;min-height:92px;" onblur="saveFunding(decodeURIComponent('${kEnc}'), null, '${eid}', '${bid}', '${fid}')">${esc(f.email_body || '')}</textarea>
+        <input type="hidden" id="${fid}" value="${esc(f.followup_msg || '')}" />
+        <div class="row" style="margin-top:4px;gap:5px;">
+          <a class="btn small primary" href="${esc(f.gmail_compose_url)}" target="_blank" rel="noopener noreferrer">Open Gmail Compose</a>
+          <button class="btn small" onclick="copyFromEl('${bid}')">Copy Email</button>
+          <button class="btn small" onclick="copyMsg('${encAttr(f.followup_msg || '')}', '4-day follow-up')">Copy Follow-up</button>
+        </div>
+      </td>
+      <td>
+        <select onchange="saveFunding(decodeURIComponent('${kEnc}'), this.value, '${eid}', '${bid}', '${fid}')">
+          <option value="new" ${f.outreach_status==='new'?'selected':''}>New</option>
+          <option value="drafted" ${f.outreach_status==='drafted'?'selected':''}>Drafted</option>
+          <option value="sent" ${f.outreach_status==='sent'?'selected':''}>Sent (+4d due)</option>
+          <option value="followed_up" ${f.outreach_status==='followed_up'?'selected':''}>Followed Up</option>
+          <option value="replied" ${f.outreach_status==='replied'?'selected':''}>Replied</option>
+          <option value="interview" ${f.outreach_status==='interview'?'selected':''}>Interview</option>
+          <option value="skipped" ${f.outreach_status==='skipped'?'selected':''}>Skipped</option>
+        </select>
+        ${f.followup_due_at ? `<div class="sub" style="margin-top:5px;">Due: ${esc(shortDate(f.followup_due_at))}</div>` : ''}
+        <div class="sub" style="margin-top:3px;">${esc(f.source_feed || '')}</div>
+      </td>
+    </tr>`;
+  });
+  html += `</tbody></table>`;
+  document.getElementById('fundWrap').innerHTML = html;
+}
+
 refresh();
 setInterval(() => {
   if (STATE?.is_running) loadStatus().then(() => { if (!STATE?.is_running) refresh(); });
   if (ACCEPTED?.is_syncing) loadAccepted();
   if (YC?.is_syncing) loadYc();
+  if (FUND?.is_syncing) loadFunding();
 }, 3000);
 </script>
 </body>
@@ -942,10 +1097,22 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             days = int((qs.get("days") or [str(DEFAULT_LOOKBACK_DAYS)])[0])
             st_filter = (qs.get("status") or [""])[0]
-            data = list_accepted_connections(DB_PATH, max_days=days, status_filter=st_filter)
+            hide_noise = (qs.get("hide_noise") or ["1"])[0] != "0"
+            data = list_accepted_connections(DB_PATH, max_days=days, status_filter=st_filter, hide_noise=hide_noise)
             with _SYNC_LOCK:
                 data["is_syncing"] = _IS_SYNCING_ACCEPTED
                 data["last_sync"] = dict(_LAST_SYNC_RESULT)
+            self._send_json(data)
+            return
+
+        if path == "/api/funding":
+            qs = urllib.parse.parse_qs(parsed.query)
+            st_filter = (qs.get("status") or [""])[0]
+            q = (qs.get("query") or [""])[0]
+            data = list_funding_leads(DB_PATH, status_filter=st_filter, query=q)
+            with _FUND_LOCK:
+                data["is_syncing"] = _IS_SYNCING_FUND
+                data["last_sync"] = dict(_LAST_FUND_RESULT)
             self._send_json(data)
             return
 
@@ -1101,6 +1268,31 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
         if path == "/api/yc/sync":
             ok, msg = _launch_yc_sync_bg()
             self._send_json({"ok": ok, "message": msg}, status=200 if ok else 409)
+            return
+
+        if path == "/api/funding/sync":
+            ok, msg = _launch_funding_sync_bg()
+            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 409)
+            return
+
+        if path == "/api/funding/update":
+            ckey = str(body.get("company_key") or "").strip()
+            if not ckey:
+                self._send_json({"ok": False, "message": "company_key required"}, status=400)
+                return
+            try:
+                changed = update_funding_lead(
+                    ckey,
+                    outreach_status=body.get("outreach_status"),
+                    contact_email=body.get("contact_email"),
+                    email_body=body.get("email_body"),
+                    followup_msg=body.get("followup_msg"),
+                    notes=body.get("notes"),
+                    db_path=DB_PATH,
+                )
+                self._send_json({"ok": changed}, status=200 if changed else 404)
+            except ValueError as exc:
+                self._send_json({"ok": False, "message": str(exc)}, status=400)
             return
 
         if path == "/api/yc/update":

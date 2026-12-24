@@ -89,15 +89,20 @@ def _find_tectonic() -> Path | None:
 
 
 def _compile_tex(tex_path: Path, out_dir: Path) -> tuple[Path, int]:
-    """Compile `.tex` -> `.pdf` and return `(pdf_path, page_count)`."""
+    """Compile `.tex` -> `.pdf` and return `(pdf_path, page_count)`.
+
+    Prefers `pdflatex.exe` so `\\DisableLigatures` emits 100% plain ASCII text
+    (zero `fi`/`fl`/`ff` Unicode ligature glyphs that break older ATS matchers),
+    falling back to `tectonic.exe` if `pdflatex` is unavailable.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = tex_path.stem
-    tectonic = _find_tectonic()
     flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    pdflatex = PDFLATEX_EXE if PDFLATEX_EXE.is_file() else (Path(shutil.which("pdflatex")) if shutil.which("pdflatex") else None)
 
-    if tectonic is not None:
+    if pdflatex is not None:
         proc = subprocess.run(
-            [str(tectonic), "--keep-logs", "--outdir", str(out_dir), str(tex_path)],
+            [str(pdflatex), "--enable-installer", "-interaction=nonstopmode", f"-output-directory={out_dir}", str(tex_path)],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -106,20 +111,22 @@ def _compile_tex(tex_path: Path, out_dir: Path) -> tuple[Path, int]:
         )
         pdf_path = out_dir / f"{stem}.pdf"
         log_path = out_dir / f"{stem}.log"
-        log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else (proc.stdout + proc.stderr)
-        log_path.unlink(missing_ok=True)
+        log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+        combined = proc.stdout + "\n" + proc.stderr + "\n" + log_text
+        for ext in (".aux", ".log", ".out"):
+            (out_dir / f"{stem}{ext}").unlink(missing_ok=True)
         if proc.returncode != 0 or not pdf_path.is_file():
-            raise RuntimeError(f"tectonic compile failed: {(proc.stderr or log_text)[:300]}")
-        m_pg = re.search(r"Output written on .*?\((\d+)\s+page", log_text)
-        pages = int(m_pg.group(1)) if m_pg else 1
+            raise RuntimeError(f"pdflatex compile failed: {combined[-300:]}")
+        m_pg = re.search(r"Output written on .*?\((\d+)\s+page", combined, re.S)
+        pages = int(m_pg.group(1)) if m_pg else _count_pdf_pages_pdfinfo(pdf_path)
         return pdf_path, pages
 
-    pdflatex = PDFLATEX_EXE if PDFLATEX_EXE.is_file() else (Path(shutil.which("pdflatex")) if shutil.which("pdflatex") else None)
-    if pdflatex is None:
-        raise FileNotFoundError("Neither tectonic.exe nor pdflatex.exe found.")
+    tectonic = _find_tectonic()
+    if tectonic is None:
+        raise FileNotFoundError("Neither pdflatex.exe nor tectonic.exe found.")
 
     proc = subprocess.run(
-        [str(pdflatex), "--enable-installer", "-interaction=nonstopmode", f"-output-directory={out_dir}", str(tex_path)],
+        [str(tectonic), "--keep-logs", "--outdir", str(out_dir), str(tex_path)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -127,14 +134,27 @@ def _compile_tex(tex_path: Path, out_dir: Path) -> tuple[Path, int]:
         creationflags=flags,
     )
     pdf_path = out_dir / f"{stem}.pdf"
-    combined = proc.stdout + "\n" + proc.stderr
-    for ext in (".aux", ".log", ".out"):
-        (out_dir / f"{stem}{ext}").unlink(missing_ok=True)
+    log_path = out_dir / f"{stem}.log"
+    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else (proc.stdout + proc.stderr)
+    log_path.unlink(missing_ok=True)
     if proc.returncode != 0 or not pdf_path.is_file():
-        raise RuntimeError(f"pdflatex compile failed: {combined[-300:]}")
-    m_pg = re.search(r"Output written on .*?\((\d+)\s+page", combined)
-    pages = int(m_pg.group(1)) if m_pg else 1
+        raise RuntimeError(f"tectonic compile failed: {(proc.stderr or log_text)[:300]}")
+    m_pg = re.search(r"Output written on .*?\((\d+)\s+page", log_text, re.S)
+    pages = int(m_pg.group(1)) if m_pg else _count_pdf_pages_pdfinfo(pdf_path)
     return pdf_path, pages
+
+
+def _count_pdf_pages_pdfinfo(pdf_path: Path) -> int:
+    pdfinfo = shutil.which("pdfinfo")
+    if pdfinfo and pdf_path.is_file():
+        try:
+            proc = subprocess.run([pdfinfo, str(pdf_path)], capture_output=True, text=True, timeout=5)
+            m = re.search(r"^Pages:\s*(\d+)", proc.stdout, re.M)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+    return 1
 
 
 ROLE_TECH_KEYWORDS = {
@@ -238,8 +258,17 @@ def apply_minimal_tex_edits(base_tex: str, edits: _MinimalTexEdits, jd_text: str
         flags=re.S,
     )
 
-    # 4. Reorder verified per-role tech tokens + add compact ATS-friendly Tech line under each Meesho role
+    # 4. Reorder verified per-role tech tokens + add compact ATS-friendly Keywords line under each Meesho role
     tex = apply_role_tech_lines(tex, jd_text)
+
+    # 5. ATS plain-ASCII hygiene: disable fi/fl/ff ligatures (pdflatex) & tidy "upto 60 percent" typo
+    if r"\DisableLigatures" not in tex and r"\usepackage{microtype}" in tex:
+        tex = tex.replace(
+            r"\usepackage{microtype}",
+            r"\usepackage{microtype}" + "\n" + r"\ifdefined\DisableLigatures\DisableLigatures{encoding = *, family = *}\fi",
+            1,
+        )
+    tex = tex.replace(r"reducing upto \textbf{60 percent}", r"reducing up to \textbf{60\%}")
 
     return tex
 

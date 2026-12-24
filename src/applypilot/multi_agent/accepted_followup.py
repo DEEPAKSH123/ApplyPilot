@@ -541,11 +541,30 @@ def sync_accepted_last_days(
     return {"status": "ok", "max_days": max_days, **stats}
 
 
+def is_likely_student_or_noise(headline: str | None, company: str | None) -> bool:
+    """Identify students, campus clubs, college-only entries, or blank-company profiles."""
+    comp = (company or "").strip()
+    head = (headline or "").strip()
+    comp_l = comp.lower()
+    head_l = head.lower()
+
+    if not comp:
+        return True
+    if any(k in comp_l for k in ("rvce", "r v ", "r.v.", "university", "college", "institute", "school", "gdg on campus", "dsc ", "ieee", "club", "chapter")):
+        return True
+    if re.search(r"\b(student|undergrad(?:uate)?|b\.?e\.?\b|b\.?tech|m\.?tech|class of 202\d|final year|aspiring|seeking opportunities|open to work|campus ambassador|fresher)\b", head_l):
+        # Allow if clearly working full-time at a real company (SDE/Software Engineer/Recruiter)
+        if not re.search(r"\b(sde|software engineer|backend engineer|recruiter|talent acquisition|founder|cto|hiring manager|engineering manager)\b", head_l):
+            return True
+    return False
+
+
 def list_accepted_connections(
     db_path: Path | str | None = None,
     *,
     max_days: int = DEFAULT_LOOKBACK_DAYS,
     status_filter: str = "",
+    hide_noise: bool = True,
 ) -> dict[str, Any]:
     conn = get_conn(db_path)
     try:
@@ -583,6 +602,32 @@ def list_accepted_connections(
     finally:
         conn.close()
 
+    now = datetime.now(timezone.utc)
+    items: list[dict[str, Any]] = []
+    noise_hidden = 0
+    followup_due = 0
+    for r in rows:
+        d = dict(r)
+        is_noise = is_likely_student_or_noise(d.get("headline"), d.get("company"))
+        d["is_noise"] = is_noise
+        # Flag sent DMs older than 4 days for follow-up bump
+        is_due = False
+        if d.get("msg_status") == "sent" and d.get("updated_at"):
+            try:
+                upd = datetime.fromisoformat(str(d["updated_at"]).replace("Z", "+00:00"))
+                if not upd.tzinfo:
+                    upd = upd.replace(tzinfo=timezone.utc)
+                is_due = (now - upd).days >= 4
+            except Exception:
+                pass
+        d["is_followup_due"] = is_due
+        if is_due:
+            followup_due += 1
+        if hide_noise and is_noise and d.get("matched_job_rowid") is None and d.get("msg_status") == "pending":
+            noise_hidden += 1
+            continue
+        items.append(d)
+
     return {
         "summary": {
             "total": int(counts_row["total"] or 0),
@@ -590,8 +635,10 @@ def list_accepted_connections(
             "sent": int(counts_row["sent"] or 0),
             "positive": int(counts_row["positive"] or 0),
             "with_open_job": int(counts_row["with_open_job"] or 0),
+            "noise_hidden": noise_hidden,
+            "followup_due": followup_due,
         },
-        "items": [dict(r) for r in rows],
+        "items": items,
     }
 
 

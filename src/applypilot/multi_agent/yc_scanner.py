@@ -107,18 +107,22 @@ def is_india_yc_company(company: dict[str, Any]) -> bool:
 
 
 def build_founder_cold_email(company: dict[str, Any]) -> tuple[str, str]:
-    """Generate a grounded, 4-line YC founder/CTO cold email (zero fabricated claims)."""
+    """Generate a short, direct, non-AI-sounding `tldr;` founder cold email (strictly verified facts)."""
     name = (company.get("name") or "your team").strip()
     batch = (company.get("batch") or "YC").strip()
     one_liner = (company.get("one_liner") or "your product").strip().rstrip(".")
-    subject = f"Backend Engineer (Meesho) — {name} ({batch})"[:85]
+    subject = f"backend eng (meesho) — {name} ({batch})"[:85]
     body = (
-        f"Hi {name} team,\n\n"
-        f"Saw you're hiring on YC ({batch}) — love what you're building ({one_liner}).\n"
-        f"I'm Deepak, an SDE-I Backend Engineer at Meesho (~2 yrs incl. 6m intern; Go, Java, Spring Boot, Kafka, Redis, RVCE '25 8.92 CGPA). "
-        f"I recently re-architected Go reconciliation cutting runtime from 50-60h to 2-3h (~95%) and built lending APIs serving 150K+ orders/day with 40% fewer DB lookups.\n"
-        f"I enjoy shipping end-to-end backend systems quickly and would love to help {name} scale — open to a quick 10-min chat?\n\n"
-        f"Best,\nDeepak S H | https://github.com/Deepak-S-H | https://www.linkedin.com/in/deepak-s-h-82b772254"
+        f"tldr;\n"
+        f"I'm a backend eng at Meesho (~2 yrs, Go/Java/Kafka/Redis). Really like what {name} is building ({one_liner}). "
+        f"Want to join a lean team and ship fast — happy to do a 10-min call or build something small to prove it.\n\n"
+        f"Hey {name} team,\n\n"
+        f"Saw you're hiring on YC ({batch}) — writing directly instead of dropping into a queue.\n\n"
+        f"At Meesho I work on Pay Later lending and financial reconciliation: re-architected our Go reconciliation pipeline "
+        f"(goroutines + adaptive RPS control) from 50-60h down to 2-3h (~95%), built BNPL/EMI APIs serving 150K+ orders/day, "
+        f"and cut onboarding DB lookups by 40% under a 300 ms SLA.\n\n"
+        f"Resume PDF attached. Happy to chat if you need someone who owns backend end-to-end.\n\n"
+        f"Best,\nDeepak S H | github.com/Deepak-S-H | linkedin.com/in/deepak-s-h-82b772254"
     )
     return subject, body
 
