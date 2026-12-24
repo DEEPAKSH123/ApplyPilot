@@ -476,11 +476,16 @@ class MultiAgentPipelineTests(unittest.TestCase):
                 databases_and_cloud="MySQL, BigQuery, GCP, Google Cloud Storage, Cloud Functions",
                 tools_and_concepts="Docker, Git, Metabase, Grafana, API Optimization, Query Optimization, Rate Limiting, Circuit Breakers, Fault Tolerance, Idempotency",
             )
-            out = jit_tailor.apply_minimal_tex_edits(raw, edits)
+            out = jit_tailor.apply_minimal_tex_edits(raw, edits, jd_text="Go, Kafka, BigQuery, MySQL, Circuit Breakers, Idempotency")
             self.assertIn(r"\documentclass[letterpaper,10pt]{article}", out)
             self.assertIn(r"Backend Engineer - Go \& Java", out)
             self.assertIn(r"\textbf{95\%}", out)
             self.assertIn("RV College of Engineering", out)
+            self.assertIn(r"\textbf{Keywords:} Circuit Breakers", out)
+            # Stable sort puts JD matches (Kafka, MySQL) first without duplicating header stack
+            self.assertIn("Kafka, MySQL, Java", out)
+            self.assertIn(r"\textbf{Keywords:} Idempotency", out)
+            self.assertNotIn("Kubernetes", out)
 
     def test_tailor_page_helpers_and_guards(self) -> None:
         from applypilot.multi_agent import resume_tailor_page

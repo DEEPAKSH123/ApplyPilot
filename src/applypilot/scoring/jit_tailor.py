@@ -137,7 +137,67 @@ def _compile_tex(tex_path: Path, out_dir: Path) -> tuple[Path, int]:
     return pdf_path, pages
 
 
-def apply_minimal_tex_edits(base_tex: str, edits: _MinimalTexEdits) -> str:
+ROLE_TECH_KEYWORDS = {
+    "intern_pay_later": {
+        "anchor": r"\textit{\small Pay Later Lending Platform} & \textit{\small Java, Spring Boot, Redis, Kafka, GCP}",
+        "label": "Pay Later Lending Platform",
+        "header_tokens": ["Java", "Spring Boot", "Redis", "Kafka", "GCP"],
+        "extra_keywords": ["REST APIs", "Streaming APIs", "Cloud Storage", "Cloud Functions", "Asynchronous Processing"],
+    },
+    "sde1_recon": {
+        "anchor": r"\textit{\small Financial Reconciliation Platform} & \textit{\small Go, Goroutines, Kafka, BigQuery}",
+        "label": "Financial Reconciliation Platform",
+        "header_tokens": ["Go", "Goroutines", "Kafka", "BigQuery"],
+        "extra_keywords": ["Concurrency", "Adaptive Rate Control", "Idempotency", "Grafana", "Event-Driven Architecture"],
+    },
+    "sde1_pay_later": {
+        "anchor": r"\textit{\small Pay Later Lending Platform} & \textit{\small Java, Spring Boot, Redis, Kafka, MySQL}",
+        "label": "Pay Later Lending Platform",
+        "header_tokens": ["Java", "Spring Boot", "Redis", "Kafka", "MySQL"],
+        "extra_keywords": ["Rate Limiting", "Circuit Breakers", "Query Optimization", "Caching", "BNPL & EMI Lending"],
+    },
+}
+
+
+def _reorder_by_jd(tokens: list[str], jd_lower: str) -> list[str]:
+    """Stable-sort strictly verified tokens so JD-mentioned keywords appear first."""
+    def _matches(tok: str) -> int:
+        tl = tok.lower()
+        # Handle short tokens like 'go' carefully with word boundaries
+        if len(tl) <= 3:
+            return 0 if re.search(rf"\b{re.escape(tl)}\b", jd_lower) else 1
+        return 0 if tl in jd_lower else 1
+
+    return sorted(tokens, key=_matches)
+
+
+def apply_role_tech_lines(tex: str, jd_text: str) -> str:
+    """Reorder verified tech headers and add one compact ATS-friendly Keywords line per Meesho role."""
+    jd_lower = (jd_text or "").lower()
+    out = tex
+    for spec in ROLE_TECH_KEYWORDS.values():
+        anchor = spec["anchor"]
+        if anchor not in out:
+            continue
+        hdr_ordered = _reorder_by_jd(spec["header_tokens"], jd_lower)
+        # Keep right-hand header for core stack and Keywords line for additional verified terms (zero duplication)
+        extra_ordered = _reorder_by_jd(spec["extra_keywords"], jd_lower)
+        kw_line = ", ".join(extra_ordered[:6])
+        new_hdr = rf"\textit{{\small {spec['label']}}} & \textit{{\small {', '.join(hdr_ordered)}}}"
+        out = out.replace(anchor, new_hdr, 1)
+        target_end = new_hdr + "\n\\end{tabular*}\\par\\vspace{1pt}"
+        if target_end in out:
+            out = out.replace(
+                target_end,
+                new_hdr
+                + "\n\\end{tabular*}\\par\\vspace{0.5pt}\n"
+                + rf"\textit{{\footnotesize \textbf{{Keywords:}} {escape_latex(kw_line)}}}\par\vspace{{1pt}}",
+                1,
+            )
+    return out
+
+
+def apply_minimal_tex_edits(base_tex: str, edits: _MinimalTexEdits, jd_text: str = "") -> str:
     """Splice minimal targeted edits into the verbatim `resume.tex` skeleton."""
     tex = base_tex
 
@@ -177,6 +237,9 @@ def apply_minimal_tex_edits(base_tex: str, edits: _MinimalTexEdits) -> str:
         count=1,
         flags=re.S,
     )
+
+    # 4. Reorder verified per-role tech tokens + add compact ATS-friendly Tech line under each Meesho role
+    tex = apply_role_tech_lines(tex, jd_text)
 
     return tex
 
@@ -410,7 +473,7 @@ def tailor_from_jd(
 
     base_tex = BASE_TEX_PATH.read_text(encoding="utf-8")
     edits = _generate_minimal_edits(clean_title, clean_company, (jd_text or "").strip(), use_llm=use_llm)
-    tailored_tex = apply_minimal_tex_edits(base_tex, edits)
+    tailored_tex = apply_minimal_tex_edits(base_tex, edits, jd_text=jd_text)
 
     try:
         saved = _compile_and_save_tex(tailored_tex, safe_company, safe_role, auto_tighten=True)
@@ -538,7 +601,7 @@ def tailor_single_job(rowid: int, validation_mode: str = "normal") -> dict[str, 
 
     base_tex = BASE_TEX_PATH.read_text(encoding="utf-8")
     edits = _generate_minimal_edits(title, company, jd_text)
-    tailored_tex = apply_minimal_tex_edits(base_tex, edits)
+    tailored_tex = apply_minimal_tex_edits(base_tex, edits, jd_text=jd_text)
 
     try:
         saved = _compile_and_save_tex(tailored_tex, safe_company, safe_role, auto_tighten=True)
