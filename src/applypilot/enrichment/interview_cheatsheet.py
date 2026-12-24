@@ -151,7 +151,15 @@ def generate_company_cheatsheet(company: str, role_title: str = "SDE Backend Eng
             res["role_title"] = role_title
             return res
 
-    # 2. Try LLM dynamic generation if Gemini API is available
+    # 2. Try LLM dynamic generation if Gemini API is available (grounded in candidate_master.json)
+    from applypilot.candidate_profile import (
+        build_candidate_grounding_prompt,
+        format_ctc_range_lpa,
+        get_notice_period_text,
+    )
+    grounding = build_candidate_grounding_prompt(include_concepts=True)
+    ctc_text = format_ctc_range_lpa()
+    notice_text = get_notice_period_text()
     try:
         from applypilot.config import load_env
         load_env()
@@ -161,11 +169,8 @@ def generate_company_cheatsheet(company: str, role_title: str = "SDE Backend Eng
         prompt = f"""You are a Principal Backend Engineer and Technical Interview Strategist.
 Generate a high-yield technical & HR interview cheat sheet for candidate Deepak S H.
 
-CANDIDATE CONTEXT:
-- Name: Deepak S H
-- Current Role: SDE-1 Backend Engineer at Meesho (~1.3 years experience)
-- Education: RV College of Engineering (RVCE), CSE Class of 2025 (CGPA: 8.92)
-- Primary Tech Stack: Java, Go (Golang), Kafka, Redis, Spring Boot, MySQL, GCP, Distributed Microservices
+CANDIDATE CONTEXT (strict source of truth — NEVER invent skills in LIMITATIONS):
+{grounding}
 - Target Company: {comp_clean}
 - Target Role: {role_title}
 
@@ -185,11 +190,11 @@ Return ONLY valid JSON matching this schema:
     "<Database / caching topic 3>",
     "<Architecture topic 4>"
   ],
-  "meesho_story_alignment": "<Exact Meesho Go/Java/Kafka/Redis story Deepak should highlight for this company>",
+  "meesho_story_alignment": "<Exact verified Meesho story Deepak should highlight (150K+ orders/day, ~95% recon speedup, ~1,000 RPS, 40% DB lookup cut at 300ms SLA)>",
   "hr_tactics": {{
     "why_leaving": "<Polite, ambitious answer for why Deepak wants to join {comp_clean}>",
-    "target_ctc": "<Market standard compensation range for 1-2 YOE backend engineer>",
-    "notice_period": "30 days at Meesho (negotiable)"
+    "target_ctc": "{ctc_text} (adjust/confirm with candidate for this company)",
+    "notice_period": "{notice_text}"
   }},
   "questions_to_ask": [
     "<Sharp question to ask the interviewer about their architecture 1>",
@@ -237,14 +242,13 @@ Return ONLY valid JSON matching this schema:
             "Relational DB indexing, ACID transaction boundaries, and row-level locking (SELECT FOR UPDATE)."
         ],
         "meesho_story_alignment": (
-            f"Highlight your experience at Meesho building high-throughput Go and Java backend services. "
-            f"Walk through how you decoupled synchronous checkout flows with Kafka events, "
-            f"leveraged Redis distributed locks for concurrency control, and tuned MySQL query execution plans."
+            f"Highlight your verified Meesho achievements: Go goroutines + adaptive RPS cutting financial reconciliation from 50-60h to 2-3h (~95%), "
+            f"and Pay Later BNPL Java/Spring Boot/Redis/Kafka/MySQL services supporting 150K+ orders/day with 40% fewer DB lookups at a 300 ms SLA."
         ),
         "hr_tactics": {
             "why_leaving": f"Deeply admire {comp_clean}'s engineering standards; excited to apply my Meesho distributed systems experience to solve your core platform challenges.",
-            "target_ctc": "25–34 LPA (standard top-tier SDE-1 / SDE-2 benchmark).",
-            "notice_period": "30 days (standard Meesho policy, buyout flexible)."
+            "target_ctc": f"{ctc_text} (confirm with candidate).",
+            "notice_period": notice_text
         },
         "questions_to_ask": [
             f"What does the P99 latency SLA look like for {comp_clean}'s primary backend services?",

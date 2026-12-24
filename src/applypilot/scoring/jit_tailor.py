@@ -423,17 +423,19 @@ def _generate_minimal_edits(title: str, company: str, jd_text: str, *, use_llm: 
         return default_edits
 
     try:
+        from applypilot.candidate_profile import find_disallowed_skills, get_limitations_denylist
         from applypilot.multi_agent.contracts import call_gemini_structured, get_genai_client
 
         client = get_genai_client()
         if client is None:
             return default_edits
 
+        deny_list = ", ".join(get_limitations_denylist())
         prompt = (
             "Reorder/lightly tailor Deepak's resume summary and skill order for this JD WITHOUT adding any new facts.\n"
             "STRICT RULES:\n"
             "- Deepak has ~2 years experience (1.3 yrs full-time SDE-I at Meesho + 6 months intern). NEVER claim 3+, 4+, or 5+ years.\n"
-            "- NEVER invent technologies not in the allowed list below (NO AWS, PostgreSQL, MongoDB, Hibernate, JPA, RabbitMQ, Kubernetes, Maven, JUnit, CI/CD).\n"
+            f"- NEVER invent technologies not in the allowed list below (NO {deny_list}).\n"
             "- Allowed Skills (only reorder — keep exact names):\n"
             f"  * languages: {', '.join(ALLOWED_SKILL_TOKENS['languages'])}\n"
             f"  * backend: {', '.join(ALLOWED_SKILL_TOKENS['backend'])}\n"
@@ -450,8 +452,10 @@ def _generate_minimal_edits(title: str, company: str, jd_text: str, *, use_llm: 
         )
         out = call_gemini_structured(client, prompt, _MinimalTexEdits, temperature=0.1)
         out.header_role_title = (out.header_role_title or title or "Backend Software Engineer").strip()[:65]
+        if find_disallowed_skills(out.header_role_title):
+            out.header_role_title = "Backend Software Engineer"
 
-        # Deterministic metric-swap, years-of-exp, & cliché guard
+        # Deterministic metric-swap, years-of-exp, full limitations deny-list, & cliché guard
         summ_l = out.profile_summary.lower()
         metric_ok = "meesho" in summ_l
         for m in re.finditer(r"(\d{1,3})\s*%", out.profile_summary):
@@ -465,7 +469,7 @@ def _generate_minimal_edits(title: str, company: str, jd_text: str, *, use_llm: 
             metric_ok = False
         if any(b in summ_l for b in ("results-driven", "extensive experience", "passionate", "dynamic")):
             metric_ok = False
-        if any(bad in summ_l for bad in ("hibernate", "rabbitmq", "kubernetes", "mongodb", "postgresql", "aws")):
+        if find_disallowed_skills(out.profile_summary):
             metric_ok = False
         if not metric_ok or not out.profile_summary.strip():
             log.warning("LLM summary failed grounding guard; keeping verbatim base summary.")
@@ -481,6 +485,67 @@ def _generate_minimal_edits(title: str, company: str, jd_text: str, *, use_llm: 
     except Exception as exc:
         log.warning("Minimal tex edit LLM fallback (%s); using clean base summary/skills.", exc)
         return default_edits
+
+
+def _record_resume_snapshot(
+    *,
+    job_rowid: int | None,
+    company: str,
+    title: str,
+    pdf_path: str,
+    tex_path: str,
+    downloads_pdf_path: str,
+    jd_text: str,
+) -> dict[str, Any]:
+    """Append an immutable SHA-256 snapshot record + copy so re-tailoring never erases prior versions."""
+    import hashlib
+
+    src_pdf = Path(pdf_path)
+    src_tex = Path(tex_path)
+    if not src_pdf.is_file():
+        return {}
+    raw_bytes = src_pdf.read_bytes()
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    ts = datetime.now(timezone.utc)
+    snap_dir = TAILORED_DIR / "snapshots"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snap_stem = f"{_safe_slug(company, 'Co', 22)}_{_safe_slug(title, 'Role', 22)}_{ts.strftime('%Y%m%d_%H%M%S')}_{sha[:8]}"
+    snap_pdf = snap_dir / f"{snap_stem}.pdf"
+    snap_tex = snap_dir / f"{snap_stem}.tex"
+    shutil.copy2(src_pdf, snap_pdf)
+    if src_tex.is_file():
+        shutil.copy2(src_tex, snap_tex)
+    now_iso = ts.isoformat(timespec="seconds")
+
+    try:
+        from applypilot.multi_agent.auto_pipeline import get_db_conn
+        conn = get_db_conn()
+        try:
+            conn.execute(
+                """
+                INSERT INTO resume_snapshots (
+                    job_rowid, company, role_title, pdf_path, tex_path,
+                    downloads_pdf_path, sha256, jd_excerpt, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_rowid,
+                    company,
+                    title,
+                    str(snap_pdf),
+                    str(snap_tex) if snap_tex.is_file() else "",
+                    downloads_pdf_path,
+                    sha,
+                    (jd_text or "")[:600],
+                    now_iso,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("Could not record resume snapshot row: %s", exc)
+    return {"snapshot_pdf": str(snap_pdf), "sha256": sha[:12]}
 
 
 def tailor_from_jd(
@@ -510,6 +575,16 @@ def tailor_from_jd(
         log.error("LaTeX tailoring/compile failed for %s / %s: %s", clean_company, clean_title, exc)
         return {"status": "error", "message": f"LaTeX resume compile failed: {exc}"}
 
+    snap = _record_resume_snapshot(
+        job_rowid=None,
+        company=clean_company,
+        title=clean_title,
+        pdf_path=saved["pdf_path"],
+        tex_path=saved["tex_path"],
+        downloads_pdf_path=saved.get("downloads_pdf_path", ""),
+        jd_text=jd_text,
+    )
+
     return {
         "status": "ok",
         "job_title": clean_title,
@@ -517,6 +592,7 @@ def tailor_from_jd(
         "safe_company": safe_company,
         "safe_role": safe_role,
         **saved,
+        **snap,
         "diff_text": _build_tex_diff(base_tex, saved["tex_content"]),
         "edits": edits.model_dump(),
     }
@@ -638,6 +714,16 @@ def tailor_single_job(rowid: int, validation_mode: str = "normal") -> dict[str, 
         log.error("LaTeX tailoring/compile failed for rowid=%d: %s", rowid, exc)
         return {"status": "error", "message": f"LaTeX resume compile failed: {exc}"}
 
+    snap = _record_resume_snapshot(
+        job_rowid=rowid,
+        company=company,
+        title=title,
+        pdf_path=saved["pdf_path"],
+        tex_path=saved["tex_path"],
+        downloads_pdf_path=saved.get("downloads_pdf_path", ""),
+        jd_text=jd_text,
+    )
+
     rel_pdf = saved["rel_pdf"]
     now = datetime.now(timezone.utc).isoformat()
     c.execute(
@@ -659,4 +745,5 @@ def tailor_single_job(rowid: int, validation_mode: str = "normal") -> dict[str, 
         "tex_path": saved["tex_path"],
         "tailored_resume_path": rel_pdf,
         "downloads_pdf_path": saved["downloads_pdf_path"],
+        **snap,
     }

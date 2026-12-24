@@ -38,6 +38,7 @@ from applypilot.multi_agent.auto_pipeline import (
     get_config,
     get_db_conn,
     list_pipeline_jobs,
+    load_search_preferences,
     run_auto_pipeline,
     save_config,
     update_apply_status,
@@ -268,6 +269,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <option value="8">8 / 10</option>
     </select>
     <a class="btn" href="/">&larr; Tailor PDF</a>
+    <button class="btn" id="btnSheets" onclick="syncSheets8Tab()">Sync 8-Tab</button>
     <button class="btn primary" id="btnRun" onclick="runNow()">Run Now</button>
     <button class="btn" onclick="toggleLog()">Log</button>
     <button class="btn" onclick="refresh()">Refresh</button>
@@ -670,6 +672,8 @@ function renderStatus() {
     const detail = k === 'prune' ? `${v.deleted_old ?? 0} old`
       : k === 'scan' ? `+${v.total_new ?? 0} new`
       : k === 'filter' ? `${v.kept ?? 0} kept`
+      : k === 'dedup' ? `-${v.deduped ?? 0} dup`
+      : k === 'verify_live' ? `${v.expired ?? 0} exp`
       : k === 'fetch_jd' ? `${v.fetched ?? 0} JDs`
       : k === 'rate' ? `${v.rated ?? 0} rated`
       : k === 'tailor' ? `${v.tailored ?? 0} PDFs`
@@ -709,24 +713,38 @@ function renderJobs() {
     const cls = !score ? 'b-idle' : (score >= 7 ? 'b-good' : (score >= 5 ? 'b-maybe' : 'b-bad'));
     const skills = (j.matched_skills || []).map(sk => `<span class="chip">${esc(sk)}</span>`).join('')
       + (j.missing_skills || []).map(sk => `<span class="chip miss">-${esc(sk)}</span>`).join('');
+    const rub = j.rubric;
+    const rubricHtml = rub
+      ? `<div class="sub" style="margin-top:3px;font-size:10.5px;">Skills ${esc(rub.skills ?? '-')}/40 &bull; Proj ${esc(rub.project_fit ?? '-')}/25 &bull; Loc ${esc(rub.location_auth ?? '-')}/15 &bull; Comp ${rub.compensation == null ? 'N/A' : esc(rub.compensation)+'/10'} &bull; TZ ${esc(rub.timezone ?? '-')}/10${j.timezone_note ? ` (${esc(j.timezone_note)})` : ''}${j.salary_note && j.salary_note !== 'Not listed' ? ` &bull; ${esc(j.salary_note)}` : ''}</div>`
+      : '';
     const fitHtml = score
       ? `<span class="badge ${cls}">${esc(score)}/10 &bull; ${esc(j.verdict || '')}</span>
          <div class="sub" style="margin-top:4px;">${esc(j.reason || '')}</div>
+         ${rubricHtml}
          <div>${skills}</div>`
       : `<span class="badge b-idle">${j.has_jd ? 'Pending Rating' : 'JD Pending'}</span>`;
     const pdfHtml = j.has_pdf
       ? `<a class="btn small primary" href="/api/resume/${esc(j.rowid)}" target="_blank" rel="noopener noreferrer">Open PDF</a>`
       : (j.has_jd ? `<button class="btn small" onclick="tailorOne(${j.rowid})">Tailor</button>` : `<span class="sub">—</span>`);
     const cid = `refc_${j.rowid}`;
+    const freshText = j.freshness_label || shortDate(j.discovered_at);
+    const liveBadge = j.liveness_status === 'live' ? ` &bull; <span class="badge b-ok">Live</span>` : '';
+    const priorBadge = j.prior_company_note ? `<div style="margin-top:3px;"><span class="badge b-maybe">${esc(j.prior_company_note)}</span></div>` : '';
 
     html += `<tr>
       <td>
         <a href="${esc(j.url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(j.title)}</strong></a>
         <div class="sub">${esc(j.company || '-')} &bull; ${esc(j.location || '-')}</div>
-        <div class="sub">${esc(j.strategy || '')} &bull; ${esc(shortDate(j.discovered_at))}${j.num_applicants != null ? ` &bull; ${j.num_applicants <= 10 ? `<span class="badge b-ok">&#9889; ${esc(j.num_applicants)} app</span>` : `${esc(j.num_applicants)} app`}` : ''}</div>
+        <div class="sub">${esc(j.strategy || '')} &bull; ${esc(freshText)}${j.num_applicants != null ? ` &bull; ${j.num_applicants <= 10 ? `<span class="badge b-ok">&#9889; ${esc(j.num_applicants)} app</span>` : `${esc(j.num_applicants)} app`}` : ''}${liveBadge}</div>
+        ${priorBadge}
       </td>
       <td>${fitHtml}</td>
-      <td>${pdfHtml}</td>
+      <td>
+        <div class="row" style="gap:4px;">
+          ${pdfHtml}
+          <button class="btn small" onclick="generatePrep(${j.rowid}, '${encAttr(j.company)}', '${encAttr(j.title)}')">Prep Pack</button>
+        </div>
+      </td>
       <td>
         <div class="row" style="gap:5px;">
           <button class="btn small done" onclick="setApply(${j.rowid}, 'applied')">Applied ✓</button>
@@ -750,6 +768,27 @@ function renderJobs() {
   }
   html += `</tbody></table>`;
   document.getElementById('jobsWrap').innerHTML = html;
+}
+
+async function generatePrep(rowid, encComp, encTitle) {
+  const company = decodeURIComponent(encComp), title = decodeURIComponent(encTitle);
+  toast(`Generating 8-section prep pack for ${company}...`);
+  const r = await fetch('/api/interview_prep', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ job_rowid: rowid, company, role_title: title })
+  }).then(x => x.json()).catch(() => ({ status:'error' }));
+  if (r.status === 'ok') toast(`Saved: ${r.filename}`);
+  else toast(r.message || 'Prep pack failed', true);
+}
+
+async function syncSheets8Tab() {
+  const btn = document.getElementById('btnSheets');
+  btn.disabled = true; btn.textContent = 'Syncing...';
+  const r = await fetch('/api/sheets/sync', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' })
+    .then(x => x.json()).catch(() => ({ status:'error' }));
+  btn.disabled = false; btn.textContent = 'Sync 8-Tab';
+  if (r.status === 'ok') toast(r.remote_status === 'synced' ? 'Synced 8 tabs + Google Sheet!' : `Exported 8 local CSV tabs (${r.remote_note || r.remote_status})`);
+  else toast(r.message || 'Sync failed', true);
 }
 
 function renderApplied() {
@@ -1116,6 +1155,16 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
             self._send_json(data)
             return
 
+        if path == "/api/interview_prep/list":
+            from applypilot.enrichment.interview_prep_pack import list_interview_packs
+            self._send_json({"items": list_interview_packs(limit=25)})
+            return
+
+        if path == "/api/watchlist":
+            prefs = load_search_preferences()
+            self._send_json({"items": prefs.get("watchlist_companies") or [], "excluded_companies": prefs.get("excluded_companies") or []})
+            return
+
         if path == "/api/yc":
             qs = urllib.parse.parse_qs(parsed.query)
             st_filter = (qs.get("status") or [""])[0]
@@ -1263,6 +1312,26 @@ class AutoJobsUIHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": changed}, status=200 if changed else 404)
             except ValueError as exc:
                 self._send_json({"ok": False, "message": str(exc)}, status=400)
+            return
+
+        if path == "/api/interview_prep":
+            from applypilot.enrichment.interview_prep_pack import generate_interview_prep_pack
+            res = generate_interview_prep_pack(
+                company=str(body.get("company") or ""),
+                role_title=str(body.get("role_title") or "Backend Software Engineer"),
+                industry=str(body.get("industry") or ""),
+                jd_text=str(body.get("jd_text") or ""),
+                job_rowid=int(body["job_rowid"]) if body.get("job_rowid") else None,
+                use_llm=bool(body.get("use_llm", True)),
+                db_path=DB_PATH,
+            )
+            self._send_json(res, status=200 if res.get("status") == "ok" else 400)
+            return
+
+        if path == "/api/sheets/sync":
+            from applypilot.export.gsheets_sync import sync_to_google_sheets
+            res = sync_to_google_sheets(push_remote=bool(body.get("push_remote", False)))
+            self._send_json(res, status=200 if res.get("status") == "ok" else 500)
             return
 
         if path == "/api/yc/sync":

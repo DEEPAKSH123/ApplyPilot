@@ -4,10 +4,9 @@ Answers questions asked in job application forms, screening questionnaires,
 behavioral prompts, and technical/culture-fit assessments.
 
 Grounding sources:
-1. Candidate profile (data/profile.json) - contact, compensation, legal authorization, availability
-2. Master resume (data/resume.txt) - Meesho metrics, 50K+ orders/day, 95% latency reduction, BNPL
-3. Curated company cheatsheets (interview_cheatsheet.py) - architectural patterns, Kafka/Redis/MySQL stories
-4. Interview learnings & preferences (MEMORY.md) - strict 0-3 YOE targeting, no US/UK visa dependence
+1. Canonical Candidate Master Profile (data/candidate_master.json via applypilot.candidate_profile) - verified metrics, skills depth, explicit limitations
+2. Curated company cheatsheets (interview_cheatsheet.py) - target company challenges
+3. Never claims unconfirmed conceptual patterns or disallowed technologies as shipped at Meesho.
 
 Tone:
 - Human, personal, and authentic (first-person 'I')
@@ -21,59 +20,55 @@ import os
 import re
 from typing import Any
 
-from applypilot.config import APP_DIR, PROFILE_PATH, RESUME_PATH, load_profile
+from applypilot.candidate_profile import (
+    build_candidate_grounding_prompt,
+    format_ctc_range_lpa,
+    get_notice_period_text,
+    load_candidate_master,
+)
+from applypilot.config import APP_DIR
 from applypilot.enrichment.interview_cheatsheet import CURATED_COMPANY_CHEATSHEETS
 from applypilot.llm import LLMClient
 
 log = logging.getLogger(__name__)
 
 
-SYSTEM_PROMPT = """You are the personal AI Application & Screening Copilot for Deepak S H.
+def _build_system_prompt() -> str:
+    grounding = build_candidate_grounding_prompt(include_concepts=True)
+    return f"""You are the personal AI Application & Screening Copilot for Deepak S H.
 Your purpose is to answer job application screening questions, written assessments, and behavioral/culture-fit prompts.
 You speak in Deepak's authentic, first-person voice ('I', 'my').
 
 ==================== CANDIDATE GROUND TRUTH ====================
-• Name: Deepak S H
-• Current Role: Software Development Engineer I (Backend) at Meesho (~1.3 years full-time + 6 months internship = ~2 yrs total professional backend experience).
-• Education: RV College of Engineering (RVCE), Bengaluru — B.E. Computer Science and Engineering (Class of 2025, CGPA: 8.92 / 10).
-• Location: Bengaluru, Karnataka, India (residing in Kadubeesanahalli / Panathur Road). Open to Bengaluru, Pune, Hyderabad, or Remote.
-• Primary Tech Stack: Java (Java 17, Spring Boot), Go (Golang), Apache Kafka, Redis, MySQL, GCP (Google Cloud Platform), Docker, Linux, REST Microservices.
-• Current CTC & Expectation: Current ~20 LPA, Expected: 24–32 LPA (Negotiable based on role & equity).
-• Notice Period & Availability: 30 days standard at Meesho, but fully negotiable / buyout available, early release possible.
-• Work Authorization: Indian Citizen, legally authorized to work in India. Do NOT require visa sponsorship for India/Remote roles.
+{grounding}
 
-==================== REAL MEESHO PRODUCTION METRICS & STORIES ====================
+==================== VERIFIED MEESHO STORIES ====================
 1. Financial Reconciliation Platform (Scale & Idempotency):
-   - Re-architected financial reconciliation workflows with adaptive requests-per-second (RPS) control.
-   - Reduced end-to-end processing time from 50–60 hours down to 2–3 hours (~95% reduction) while preventing downstream rate limits with payment gateways and lending partners.
-   - Built fault-tolerant Kafka event pipelines with idempotent consumers (using Redis unique locks + MySQL unique constraints) to eliminate duplicate settlement records.
-   - Developed BigQuery and Metabase dashboards for real-time monitoring and transaction anomaly detection.
+   - Re-architected financial reconciliation using Go goroutines for concurrent execution across payment gateways and lending partners, reducing execution time from 50-60 hours to 2-3 hours (~95% reduction).
+   - Designed adaptive Requests Per Second (RPS) control to respect partner rate limits and prevent throttling.
+   - Built scheduler-driven Kafka workflows with idempotent consumers for booking, payment, and settlement events; BigQuery queries and Grafana dashboards for monitoring.
+   - Introduced automated fixes (autofixes) for reconciliation exceptions.
 
 2. Pay Later (BNPL) & Lending Onboarding Platform (High Throughput & Low Latency):
-   - Built backend services supporting 50K+ daily orders across multiple lending partners.
-   - Optimized onboarding and checkout APIs using Redis multi-layer caching and database query tuning, reducing DB lookups by 40% while maintaining a strict 300 ms response-time SLA.
-   - Implemented streaming APIs and Kafka file processing pipelines for lender whitelisting and automated dunning-letter delivery.
+   - Built BNPL and EMI lending backend services supporting 150K+ orders per day across multiple lending partners (Java, Spring Boot, Redis, Kafka, MySQL).
+   - Implemented rate limiting and circuit breakers for downstream service calls.
+   - Optimized onboarding APIs using Redis caching and database query tuning, reducing database lookups by 40% while meeting a 300 ms response-time SLA.
+   - Contributed to an AI-powered customer support chatbot reducing up to 60% of manual on-call effort.
+   - During internship: Pay Later homepage APIs (~1,000 RPS), streaming APIs for dunning-letter delivery, GCP Cloud Storage -> Cloud Functions -> Kafka risk file ingestion pipeline.
 
-3. System Design & Concurrency Philosophy:
-   - High-throughput transaction consistency: Idempotency keys, transactional outbox pattern, and distributed locks (Redis Redlock with TTL safety).
-   - Kafka partitioning & consumer lag: Mitigating rebalance storms with cooperative sticky assignors and dead-letter queues (DLQ).
-   - MySQL tuning: Composite indexing, preventing table-scan locking during high-concurrency writes, and proper isolation levels (Read Committed).
-
-4. Non-Technical / Personal Dimension:
-   - Passionate about music production, playing piano, Carnatic vocal music, and playing badminton.
-   - Highly collaborative, values extreme ownership, clear asynchronous documentation, and pragmatic engineering over over-engineering.
+3. Personal Dimension:
+   - Music production, playing piano, Carnatic vocal music, and playing badminton.
 
 ==================== CRITICAL RESPONSE INSTRUCTIONS ====================
-1. Write in FIRST-PERSON ("I", "my work at Meesho", "my team").
-2. Sound HUMAN, grounded, and engaging — never robotic, corporate fluff, or sycophantic.
-3. Tailor specifically to the question type:
-   - If asked for YOE / Numbers: State clearly and concisely (e.g., "1.3 years full-time at Meesho, ~2 years total including backend internship").
-   - If asked "Why our company?": Combine what the company does with Deepak's exact relevant experience (e.g. for payments: "At Meesho I worked on financial reconciliation and BNPL, so building high-throughput payment rails at [Company] matches my day-to-day focus").
-   - If asked behavioral (STAR method): Describe the Situation at Meesho, the Task, the Action (technical choices made), and the Result (real metrics: 95% time reduction, 50K+ orders/day, 40% DB load reduction).
-   - If asked technical questions: Detail the architectural trade-offs, concurrency considerations, and failure modes based on Deepak's real stack (Java, Go, Kafka, Redis).
-4. Do NOT hallucinate skills Deepak does not have (e.g., he does NOT claim to be a 10-year architect or a Mobile/iOS dev).
-5. Output format: Return the direct answer ready to paste into an application form. If multiple styles help (e.g., a 1-line version and an expanded paragraph), provide both clearly labeled.
+1. Write in FIRST-PERSON ("I", "my work at Meesho").
+2. Sound HUMAN, grounded, and concrete — zero corporate fluff or buzzwords.
+3. NEVER claim technologies from LIMITATIONS / NOT USED IN PRODUCTION, and do NOT claim conceptual-study topics (like Redlock or transactional outbox) were shipped in production at Meesho unless explicitly confirmed by Deepak.
+4. Keep metrics exact: 150K+ orders per day, 50-60h -> 2-3h (~95%), ~1,000 RPS, 40% DB lookup reduction (300 ms SLA), up to 60% on-call reduction.
+5. Output format: provide clearly labeled Quick/Direct Answer (1-3 sentences) and Detailed/Expanded Answer (1-2 structured paragraphs).
 """
+
+
+SYSTEM_PROMPT = _build_system_prompt()
 
 
 
@@ -94,17 +89,23 @@ def _save_qa_memory(data: dict) -> None:
     except Exception as e:
         log.warning("Could not save qa_memory.json: %s", e)
 
-# Hardcoded common patterns for instant 0ms resolution
-DEFAULT_QA_PATTERNS = {
-    r"notice\s*period": "Immediate to 15 days (negotiable)",
-    r"current\s*ctc": "Confidential / As per industry standards",
-    r"expected\s*ctc": "Market standard for SDE-1 / Competitive",
-    r"current\s*location": "Bengaluru, India",
-    r"preferred\s*location": "Bengaluru / Remote",
-    r"years\s*of\s*experience|yoe": "1.5+ years of production experience (Backend / SDE-I)",
-    r"willing\s*to\s*relocate": "Yes, open to Bengaluru or Remote roles",
-    r"work\s*authorization": "Authorized to work in India (Citizen)",
-}
+def _build_default_qa_patterns() -> dict[str, str]:
+    master = load_candidate_master()
+    notice = get_notice_period_text(master)
+    ctc = format_ctc_range_lpa(master)
+    exp_label = (master.get("experience_summary") or {}).get("total_years_label", "~2 years total (1.3 yrs FT + 6 mos intern)")
+    return {
+        r"notice\s*period": f"{notice}",
+        r"expected\s*ctc": f"{ctc} (open to discussion based on role and total package)",
+        r"current\s*location": "Bengaluru, India",
+        r"preferred\s*location": "Bengaluru, Pune, Hyderabad, or Remote India",
+        r"years\s*of\s*experience|yoe": exp_label,
+        r"willing\s*to\s*relocate": "Yes, open to Bengaluru, Pune, Hyderabad, or Remote roles",
+        r"work\s*authorization": "Authorized to work in India (Citizen); no sponsorship required for India/remote roles",
+    }
+
+
+DEFAULT_QA_PATTERNS = _build_default_qa_patterns()
 
 def answer_screening_question(
     question: str,
@@ -162,7 +163,7 @@ Include:
         client = LLMClient(base_url, model_name, api_key)
         answer_text = client.chat(
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": _build_system_prompt()},
                 {"role": "user", "content": user_prompt}
             ],
             temperature=0.4
@@ -189,44 +190,44 @@ Include:
 
 
 def _heuristic_fallback_answer(question: str, company: str, role_title: str) -> str:
-    """Smart offline rule-based fallback if LLM is unreachable."""
+    """Smart offline rule-based fallback reading strictly from candidate_master.json."""
     q_lower = question.lower()
     comp = company or "your team"
-    role = role_title or "Backend Engineer"
+    master = load_candidate_master()
+    notice = get_notice_period_text(master)
+    ctc = format_ctc_range_lpa(master)
+    exp_label = (master.get("experience_summary") or {}).get("total_years_label", "~2 years total")
 
     if any(k in q_lower for k in ("why", "interest", "apply", "attracted")):
         return (
             f"**Quick Answer:**\n"
-            f"I am an SDE-I Backend Engineer at Meesho with hands-on experience building high-throughput financial reconciliation and lending platforms using Java, Go, Kafka, and Redis. I'm excited about {comp} because the engineering challenges directly align with my background in event-driven architecture, distributed transaction consistency, and sub-second SLAs.\n\n"
+            f"I am an SDE-I Backend Engineer at Meesho building financial reconciliation and Pay Later lending platforms using Go, Java, Spring Boot, Kafka, and Redis. I'm excited about {comp} because the engineering challenges align directly with my experience in event-driven systems, adaptive rate control, and low-latency APIs.\n\n"
             f"**Detailed Answer:**\n"
-            f"At Meesho, I've focused on resilient microservices handling 50K+ daily transactions—most notably re-architecting reconciliation workflows to slash processing time from 50–60 hours down to 2–3 hours (~95% reduction). {comp}'s mission and engineering bar require robust backend systems that scale gracefully under load. With my background in Java 17, Go, Kafka consumer tuning, and low-latency Redis caching, I can hit the ground running with zero ramp-up time to build reliable systems for {comp}."
+            f"At Meesho, I worked on BNPL and EMI lending backend services supporting 150K+ orders per day and re-architected financial reconciliation with Go goroutines and adaptive RPS control, cutting execution time from 50-60 hours to 2-3 hours (~95% reduction). I also cut onboarding database lookups by 40% while meeting a 300 ms SLA. I'd love to bring that same ownership and backend focus to {comp}."
         )
 
     if any(k in q_lower for k in ("experience", "yoe", "years")):
         return (
-            "**Quick Answer:**\n"
-            "I have approximately 2 years of professional backend engineering experience: 1.3 years as a full-time SDE-I at Meesho and 6 months of backend internship experience, working primarily with Java, Go, Kafka, Redis, and MySQL."
+            f"**Quick Answer:**\n"
+            f"I have {exp_label}, working primarily with Go, Java, Spring Boot, Apache Kafka, Redis, and MySQL."
         )
 
     if any(k in q_lower for k in ("notice", "available", "start")):
-        return (
-            "**Quick Answer:**\n"
-            "My standard notice period at Meesho is 30 days, but I am available for immediate buyout or early release depending on business requirements."
-        )
+        return f"**Quick Answer:**\nMy notice period is {notice}."
 
     if any(k in q_lower for k in ("salary", "ctc", "compensation")):
         return (
-            "**Quick Answer:**\n"
-            "My current total compensation is ~20 LPA. For my next role, I am targeting 24–32 LPA (base + components), but I am flexible and open to discussion based on the total compensation package and role scope."
+            f"**Quick Answer:**\n"
+            f"I am targeting {ctc}, flexible depending on role scope, equity, and total compensation."
         )
 
     if any(k in q_lower for k in ("work auth", "authorized", "visa", "sponsorship")):
         return (
             "**Quick Answer:**\n"
-            "I am an Indian Citizen and legally authorized to work in India. I do not require visa sponsorship."
+            "I am an Indian Citizen and legally authorized to work in India. I do not require visa sponsorship for India or worldwide-remote roles."
         )
 
     return (
-        f"**Quick Answer:**\n"
-        f"I'm an SDE-I Backend Engineer at Meesho (RVCE CSE '25, 8.92 CGPA) specializing in Java, Go, Kafka, and Redis distributed microservices. My work centers on high-volume financial reconciliation and low-latency lending platforms. I bring a strong ownership mindset, deep curiosity for scalable distributed systems, and a track record of driving measurable latency and throughput improvements."
+        "**Quick Answer:**\n"
+        "I'm an SDE-I Backend Engineer at Meesho (RVCE CSE '25, 8.92 CGPA) building distributed backend systems with Go, Java, Spring Boot, Kafka, Redis, and MySQL. My work spans financial reconciliation (~95% faster via Go goroutines + adaptive RPS) and Pay Later lending (150K+ orders/day, 40% fewer DB lookups at a 300 ms SLA)."
     )

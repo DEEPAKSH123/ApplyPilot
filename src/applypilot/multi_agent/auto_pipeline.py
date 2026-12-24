@@ -59,6 +59,22 @@ AUTO_LOCK_FILE = MULTI_AGENT_DIR / "auto_pipeline.lock"
 AUTO_CONFIG_FILE = MULTI_AGENT_DIR / "auto_pipeline_config.json"
 AUTO_STATUS_FILE = MULTI_AGENT_LOGS_DIR / "last_auto_run.json"
 AUTO_LOG_FILE = MULTI_AGENT_LOGS_DIR / "auto_pipeline.log"
+SEARCH_PREFS_FILE = APP_DIR / "search_preferences.json"
+WORKDAY_STATE_FILE = MULTI_AGENT_DIR / "workday_last_scan.json"
+
+CLOSED_POSTING_PATTERNS = (
+    "no longer accepting applications",
+    "this job is no longer available",
+    "this posting is no longer available",
+    "job has expired",
+    "posting has expired",
+    "position has been filled",
+    "this job is closed",
+    "job posting is closed",
+    "requisition is closed",
+    "role has been filled",
+    "closed-job",
+)
 
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -235,6 +251,64 @@ class JobFitRating(BaseModel):
     reason: str
     matched_skills: list[str] = Field(default_factory=list)
     missing_skills: list[str] = Field(default_factory=list)
+    skills_score: int = Field(default=0, ge=0, le=40)
+    project_fit_score: int = Field(default=0, ge=0, le=25)
+    location_auth_score: int = Field(default=0, ge=0, le=15)
+    compensation_score: int | None = Field(default=None, ge=0, le=10)
+    timezone_score: int = Field(default=0, ge=0, le=10)
+    timezone_note: str = ""
+    salary_note: str = ""
+
+
+def load_search_preferences() -> dict[str, Any]:
+    """Load editable exclusions, off-target title patterns, watchlist, and comp rules."""
+    defaults: dict[str, Any] = {
+        "excluded_companies": [],
+        "excluded_industries": [],
+        "off_target_title_patterns": [],
+        "watchlist_companies": [],
+        "compensation": {"min_inr": 1800000, "target_inr": 2400000, "max_inr": 3000000},
+        "workday_cooldown_hours": 12,
+    }
+    saved = load_json_safe(SEARCH_PREFS_FILE, {}) or {}
+    if isinstance(saved, dict):
+        defaults.update(saved)
+    return defaults
+
+
+def _norm_key(text: str | None) -> str:
+    """Normalize company or title string for reliable duplicate matching."""
+    if not text:
+        return ""
+    s = re.sub(r"\b(pvt|private|ltd|limited|inc|llc|corp|corporation|technologies|technology|india)\b", " ", str(text).lower())
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _norm_url(url: str | None) -> str:
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(str(url).strip())
+    host = parsed.netloc.lower().replace("www.", "")
+    path = parsed.path.rstrip("/").lower()
+    return f"{host}{path}"
+
+
+def _format_freshness_label(date_posted: str | None, discovered_at: str | None) -> str:
+    """Return honest freshness label — never pretend discovered_at is posted date."""
+    dp = _parse_iso(date_posted)
+    now = datetime.now(timezone.utc)
+    if dp is not None:
+        age_sec = max(0.0, (now - dp).total_seconds())
+        if age_sec < 3600:
+            return f"Posted {max(1, int(age_sec // 60))}m ago"
+        if age_sec < 86400:
+            return f"Posted {int(age_sec // 3600)}h ago"
+        return f"Posted {int(age_sec // 86400)}d ago"
+    disc = _parse_iso(discovered_at)
+    if disc is not None:
+        days = max(0, int((now - disc).total_seconds() // 86400))
+        return "Post date unverified (seen today)" if days == 0 else f"Post date unverified (seen {days}d ago)"
+    return "Post date unknown"
 
 
 def _setup_logger() -> logging.Logger:
@@ -292,7 +366,7 @@ def get_db_conn(db_path: Path | str | None = None) -> sqlite3.Connection:
 
 
 def ensure_auto_schema(conn: sqlite3.Connection) -> None:
-    """Create lightweight additive table for fit verdict, skills, and referral tracking."""
+    """Create/migrate lightweight additive tables for rubric ratings, snapshots, and company research."""
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS job_rating_details (
@@ -304,6 +378,57 @@ def ensure_auto_schema(conn: sqlite3.Connection) -> None:
             referral_status TEXT DEFAULT 'not_asked',
             referral_contact TEXT DEFAULT '',
             referral_notes TEXT DEFAULT '',
+            updated_at TEXT
+        )
+        """
+    )
+    existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(job_rating_details)").fetchall()}
+    add_cols = (
+        ("skills_score", "INTEGER"),
+        ("project_fit_score", "INTEGER"),
+        ("location_auth_score", "INTEGER"),
+        ("compensation_score", "INTEGER"),
+        ("timezone_score", "INTEGER"),
+        ("timezone_note", "TEXT DEFAULT ''"),
+        ("salary_note", "TEXT DEFAULT ''"),
+        ("rubric_json", "TEXT"),
+        ("last_liveness_check_at", "TEXT"),
+        ("liveness_status", "TEXT DEFAULT ''"),
+        ("prior_company_note", "TEXT DEFAULT ''"),
+    )
+    for col, col_type in add_cols:
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE job_rating_details ADD COLUMN {col} {col_type}")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS resume_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_rowid INTEGER,
+            company TEXT,
+            role_title TEXT,
+            pdf_path TEXT,
+            tex_path TEXT,
+            downloads_pdf_path TEXT,
+            sha256 TEXT,
+            jd_excerpt TEXT,
+            created_at TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS company_research_notes (
+            company_key TEXT PRIMARY KEY,
+            company TEXT,
+            role_title TEXT,
+            domain TEXT,
+            business_model TEXT,
+            leadership TEXT,
+            competitors TEXT,
+            compensation_notes TEXT,
+            hiring_process TEXT,
+            pack_path TEXT,
             updated_at TEXT
         )
         """
@@ -373,11 +498,21 @@ def check_strict_guardrails(
     if is_bad_company_name(company):
         return False, "bad_company"
 
+    prefs = load_search_preferences()
+    comp_norm = _norm_key(company)
+    for ex_c in prefs.get("excluded_companies") or []:
+        ex_norm = _norm_key(ex_c)
+        if ex_norm and (ex_norm == comp_norm or (len(ex_norm) >= 6 and ex_norm in comp_norm)):
+            return False, f"excluded_company:{ex_c}"
+
     t = (title or "").strip()
     if not t:
         return False, "empty_title"
-    for pat in EXTRA_BANNED_TITLE_PATTERNS:
-        m = re.search(pat, t, re.I)
+    for pat in (*EXTRA_BANNED_TITLE_PATTERNS, *(prefs.get("off_target_title_patterns") or [])):
+        try:
+            m = re.search(pat, t, re.I)
+        except re.error:
+            continue
         if m:
             return False, f"banned_title:{m.group(0)}"
 
@@ -481,10 +616,20 @@ def scan_sources(enabled_sources: list[str], linkedin_hours: int, logger: loggin
                 out = run_ats_discovery(workers=4)
                 found, new = int(out.get("found") or 0), int(out.get("new") or 0)
             elif src == "workday":
+                prefs = load_search_preferences()
+                cooldown_h = float(prefs.get("workday_cooldown_hours") or 12)
+                wd_state = load_json_safe(WORKDAY_STATE_FILE, {}) or {}
+                last_wd = _parse_iso(wd_state.get("last_run_at"))
+                if last_wd and (datetime.now(timezone.utc) - last_wd).total_seconds() < cooldown_h * 3600:
+                    elapsed_h = round((datetime.now(timezone.utc) - last_wd).total_seconds() / 3600, 1)
+                    results[src] = {"status": "skipped_cooldown", "found": 0, "new": 0, "sec": 0.0, "note": f"Ran {elapsed_h}h ago (cooldown {cooldown_h}h)"}
+                    logger.info("[scan:workday] skipped (cooldown %.1fh / %.1fh)", elapsed_h, cooldown_h)
+                    continue
                 from applypilot.discovery.workday import run_workday_discovery
                 # workers=1 prevents Workday HTTP 429 bursts
                 out = run_workday_discovery(workers=1)
                 found, new = int(out.get("found") or 0), int(out.get("new") or 0)
+                atomic_write_json(WORKDAY_STATE_FILE, {"last_run_at": _utc_now_iso(), "found": found, "new": new})
             elif src == "linkedin":
                 from applypilot.networking.linkedin import scan_linkedin_incognito_recent_jobs
                 out = scan_linkedin_incognito_recent_jobs(
@@ -549,12 +694,109 @@ def apply_strict_filter(db_path: Path | str | None = None, max_years: int = 4) -
         conn.close()
 
 
+def mark_duplicate_applied_jobs(db_path: Path | str | None = None) -> dict[str, int]:
+    """Cross-check active unapplied jobs against applied jobs & Gmail application_responses.
+
+    - Exact match on normalized (company, title) OR normalized URL -> mark ignored (auto:duplicate_applied).
+    - Company-only match (different title) -> preserve job, attach `prior_company_note` warning chip.
+    """
+    conn = get_db_conn(db_path)
+    now = _utc_now_iso()
+    deduped = 0
+    noted = 0
+    try:
+        applied_pairs: set[tuple[str, str]] = set()
+        applied_urls: set[str] = set()
+        applied_companies: dict[str, str] = {}
+
+        applied_rows = conn.execute(
+            """
+            SELECT site, title, url, application_url, applied_at
+            FROM jobs
+            WHERE lower(COALESCE(apply_status, '')) = 'applied'
+               OR length(trim(COALESCE(applied_at, ''))) > 0
+            """
+        ).fetchall()
+        for r in applied_rows:
+            cn, tn = _norm_key(r["site"]), _norm_key(r["title"])
+            if cn and tn:
+                applied_pairs.add((cn, tn))
+            if cn:
+                applied_companies.setdefault(cn, f"Already applied ({(r['applied_at'] or '')[:10] or 'prior'})")
+            for u in (r["application_url"], r["url"]):
+                nu = _norm_url(u)
+                if nu:
+                    applied_urls.add(nu)
+
+        has_resp = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_responses'"
+        ).fetchone()
+        resp_pairs: set[tuple[str, str]] = set()
+        if has_resp:
+            for r in conn.execute("SELECT company, role_title, category FROM application_responses").fetchall():
+                cn, tn = _norm_key(r["company"]), _norm_key(r["role_title"])
+                cat = (r["category"] or "response").strip()
+                if cn and tn:
+                    resp_pairs.add((cn, tn))
+                if cn:
+                    applied_companies.setdefault(cn, f"Prior Gmail: {cat}")
+
+        active_rows = conn.execute(
+            """
+            SELECT rowid, site, title, url, application_url
+            FROM jobs
+            WHERE lower(COALESCE(apply_status, '')) NOT IN ('applied', 'ignored', 'skipped')
+              AND length(trim(COALESCE(applied_at, ''))) = 0
+            """
+        ).fetchall()
+        for r in active_rows:
+            rowid = int(r["rowid"])
+            cn, tn = _norm_key(r["site"]), _norm_key(r["title"])
+            nu_app = _norm_url(r["application_url"])
+            nu_raw = _norm_url(r["url"])
+            dup_reason = ""
+            if (nu_app and nu_app in applied_urls) or (nu_raw and nu_raw in applied_urls):
+                dup_reason = "auto:duplicate_applied_url"
+            elif cn and tn and (cn, tn) in applied_pairs:
+                dup_reason = "auto:duplicate_applied_role"
+            elif cn and tn and (cn, tn) in resp_pairs:
+                dup_reason = "auto:duplicate_gmail_ack"
+
+            if dup_reason:
+                conn.execute(
+                    "UPDATE jobs SET apply_status = 'ignored', ignore_reason = ? WHERE rowid = ?",
+                    (dup_reason, rowid),
+                )
+                deduped += 1
+            elif cn and cn in applied_companies:
+                conn.execute(
+                    """
+                    INSERT INTO job_rating_details (job_rowid, prior_company_note, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(job_rowid) DO UPDATE SET
+                        prior_company_note = excluded.prior_company_note,
+                        updated_at = excluded.updated_at
+                    """,
+                    (rowid, applied_companies[cn], now),
+                )
+                noted += 1
+        conn.commit()
+        return {"deduped": deduped, "company_notes": noted}
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
-# Step 4: Pure-HTTP full JD fetcher (zero Playwright dependency)
+# Step 4: Pure-HTTP full JD fetcher + Liveness check (zero Playwright dependency)
 # ---------------------------------------------------------------------------
 
+def _is_closed_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(p in low for p in CLOSED_POSTING_PATTERNS)
+
+
 def fetch_job_description_http(url: str, company: str = "", client: httpx.Client | None = None) -> str:
-    """Fetch full JD text via official ATS JSON APIs or HTML JSON-LD fallback."""
+    """Fetch full JD text via official ATS JSON APIs (incl. Workday CXS, Rippling, Workable) or HTML JSON-LD."""
     if not is_valid_http_url(url):
         return ""
 
@@ -624,17 +866,51 @@ def fetch_job_description_http(url: str, company: str = "", client: httpx.Client
                         if len(text) >= 120:
                             return text[:12000]
 
-        # 4. Generic HTML JSON-LD JobPosting fallback (works on Workday/Ashby/LinkedIn guest/career sites)
+        # 3c. Workday CXS API
+        m_wd = re.match(r"^([^.]+\.wd\d+\.myworkdayjobs\.com)/(?:[a-z]{2}-[A-Z]{2}/)?([^/]+)/job/(.+)$", f"{host}{parsed.path}")
+        if m_wd:
+            wd_host, wd_site, wd_path = m_wd.group(1), m_wd.group(2), m_wd.group(3)
+            tenant = wd_host.split(".")[0]
+            cxs_url = f"https://{wd_host}/wday/cxs/{tenant}/{wd_site}/job/{wd_path}"
+            r = http.get(cxs_url, headers={**HTTP_HEADERS, "Accept": "application/json"})
+            if r.status_code == 200:
+                info = (r.json() or {}).get("jobPostingInfo") or {}
+                text = strip_html_clean(info.get("jobDescription") or "")
+                if len(text) >= 120:
+                    return text[:12000]
+
+        # 3d. Rippling ATS v2 API
+        m_rip = re.search(r"ats\.rippling\.com/([^/]+)/jobs/([a-f0-9-]+)", url, re.I)
+        if m_rip:
+            slug, jid = m_rip.group(1), m_rip.group(2)
+            r = http.get(f"https://api.rippling.com/platform/api/ats/v2/board/{slug}/jobs/{jid}")
+            if r.status_code == 200:
+                d = r.json()
+                raw_desc = d.get("description") or {}
+                if isinstance(raw_desc, dict):
+                    raw_desc = "\n\n".join(str(v) for v in raw_desc.values() if isinstance(v, str))
+                text = strip_html_clean(str(raw_desc))
+                if len(text) >= 120:
+                    return text[:12000]
+
+        # 3e. Workable shortcode (strip /apply so we hit public job page)
+        fetch_url = re.sub(r"/apply/?$", "", url, flags=re.I) if "apply.workable.com/j/" in host + parsed.path else url
+
+        # 4. LinkedIn guest API fallback
         if "linkedin.com" in host:
             m_li = re.search(r"/jobs/view/.*?(\d{8,})", url)
             if m_li:
                 r = http.get(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m_li.group(1)}")
-                if r.status_code == 200:
-                    text = strip_html_clean(r.text)
+                if r.status_code == 200 and not _is_closed_text(r.text):
+                    # Focus on the description container when present
+                    m_desc = re.search(r'show-more-less-html__markup[^>]*>(.*?)</div>', r.text, re.I | re.S)
+                    raw_chunk = m_desc.group(1) if m_desc else r.text
+                    text = strip_html_clean(raw_chunk)
                     if len(text) >= 150:
                         return text[:12000]
+                return ""
 
-        r = http.get(url)
+        r = http.get(fetch_url)
         if r.status_code == 200 and r.text:
             for m_ld in re.finditer(
                 r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
@@ -657,6 +933,138 @@ def fetch_job_description_http(url: str, company: str = "", client: httpx.Client
         if owns_client:
             http.close()
     return ""
+
+
+def check_url_liveness_http(url: str, company: str = "", client: httpx.Client | None = None) -> str:
+    """Return 'live', 'expired', or 'unknown' (never flags auth-walled 403/429/999 as expired)."""
+    if not is_valid_http_url(url):
+        return "expired"
+    owns_client = client is None
+    http = client or httpx.Client(headers=HTTP_HEADERS, timeout=9.0, follow_redirects=True)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.netloc.lower()
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        m_gh = re.search(r"greenhouse\.io/([^/]+)/jobs/(\d+)", url, re.I)
+        if m_gh:
+            r = http.get(f"https://boards-api.greenhouse.io/v1/boards/{m_gh.group(1)}/jobs/{m_gh.group(2)}")
+            return "expired" if r.status_code in (404, 410) else ("live" if r.status_code == 200 else "unknown")
+
+        m_lev = re.search(r"jobs\.lever\.co/([^/]+)/([a-f0-9-]+)", url, re.I)
+        if m_lev:
+            r = http.get(f"https://api.lever.co/v0/postings/{m_lev.group(1)}/{m_lev.group(2)}")
+            if r.status_code in (404, 410):
+                r2 = http.get(f"https://api.eu.lever.co/v0/postings/{m_lev.group(1)}/{m_lev.group(2)}")
+                return "expired" if r2.status_code in (404, 410) else ("live" if r2.status_code == 200 else "unknown")
+            return "live" if r.status_code == 200 else "unknown"
+
+        m_sr = re.search(r"jobs\.smartrecruiters\.com/([^/]+)/(\d+)", url, re.I)
+        if m_sr:
+            r = http.get(f"https://api.smartrecruiters.com/v1/companies/{m_sr.group(1)}/postings/{m_sr.group(2)}")
+            return "expired" if r.status_code in (404, 410) else ("live" if r.status_code == 200 else "unknown")
+
+        m_rip = re.search(r"ats\.rippling\.com/([^/]+)/jobs/([a-f0-9-]+)", url, re.I)
+        if m_rip:
+            r = http.get(f"https://api.rippling.com/platform/api/ats/v2/board/{m_rip.group(1)}/jobs/{m_rip.group(2)}")
+            return "expired" if r.status_code in (404, 410) else ("live" if r.status_code == 200 else "unknown")
+
+        m_wd = re.match(r"^([^.]+\.wd\d+\.myworkdayjobs\.com)/(?:[a-z]{2}-[A-Z]{2}/)?([^/]+)/job/(.+)$", f"{host}{parsed.path}")
+        if m_wd:
+            wd_host, wd_site, wd_path = m_wd.group(1), m_wd.group(2), m_wd.group(3)
+            r = http.get(f"https://{wd_host}/wday/cxs/{wd_host.split('.')[0]}/{wd_site}/job/{wd_path}")
+            if r.status_code in (404, 410):
+                return "expired"
+            if r.status_code == 200:
+                info = (r.json() or {}).get("jobPostingInfo") or {}
+                if info.get("canApply") is False:
+                    return "expired"
+                return "live"
+            return "unknown"
+
+        if "linkedin.com" in host:
+            m_li = re.search(r"/jobs/view/.*?(\d{8,})", url)
+            if m_li:
+                r = http.get(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m_li.group(1)}")
+                if r.status_code in (404, 410):
+                    return "expired"
+                if r.status_code == 200:
+                    return "expired" if _is_closed_text(r.text) else "live"
+            return "unknown"
+
+        r = http.get(re.sub(r"/apply/?$", "", url, flags=re.I) if "workable.com/j/" in url else url)
+        if r.status_code in (404, 410):
+            return "expired"
+        if r.status_code == 200:
+            return "expired" if _is_closed_text(r.text[:40000]) else "live"
+        return "unknown"
+    except Exception:
+        return "unknown"
+    finally:
+        if owns_client:
+            http.close()
+
+
+def verify_active_jobs_liveness(db_path: Path | str | None = None, *, limit: int = 25) -> dict[str, int]:
+    """Probe top unapplied jobs older than 12h since last check; ignore confirmed expired postings."""
+    conn = get_db_conn(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT j.rowid, j.site, j.application_url, j.url, d.last_liveness_check_at
+            FROM jobs j
+            LEFT JOIN job_rating_details d ON d.job_rowid = j.rowid
+            WHERE lower(COALESCE(j.apply_status, '')) NOT IN ('applied', 'ignored', 'skipped')
+              AND length(trim(COALESCE(j.applied_at, ''))) = 0
+            ORDER BY COALESCE(d.last_liveness_check_at, '') ASC, COALESCE(j.fit_score, 0) DESC, j.rowid DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    checked = 0
+    expired = 0
+    live = 0
+    now = _utc_now_iso()
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=12)
+
+    with httpx.Client(headers=HTTP_HEADERS, timeout=9.0, follow_redirects=True) as http:
+        conn = get_db_conn(db_path)
+        try:
+            for r in rows:
+                prev = _parse_iso(r["last_liveness_check_at"])
+                if prev and prev > cutoff:
+                    continue
+                target = (r["application_url"] or r["url"] or "").strip()
+                if "linkedin.com" in target.lower():
+                    time.sleep(0.35)
+                st = check_url_liveness_http(target, r["site"] or "", client=http)
+                checked += 1
+                conn.execute(
+                    """
+                    INSERT INTO job_rating_details (job_rowid, last_liveness_check_at, liveness_status, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(job_rowid) DO UPDATE SET
+                        last_liveness_check_at = excluded.last_liveness_check_at,
+                        liveness_status = excluded.liveness_status,
+                        updated_at = excluded.updated_at
+                    """,
+                    (int(r["rowid"]), now, st, now),
+                )
+                if st == "expired":
+                    conn.execute(
+                        "UPDATE jobs SET apply_status = 'ignored', ignore_reason = 'auto:expired_posting' WHERE rowid = ?",
+                        (int(r["rowid"]),),
+                    )
+                    expired += 1
+                elif st == "live":
+                    live += 1
+            conn.commit()
+        finally:
+            conn.close()
+    return {"checked": checked, "live": live, "expired": expired}
 
 
 def fetch_missing_jds(db_path: Path | str | None = None, *, limit: int = 40, max_years: int = 4) -> dict[str, int]:
@@ -687,6 +1095,8 @@ def fetch_missing_jds(db_path: Path | str | None = None, *, limit: int = 40, max
         try:
             for r in rows:
                 target = (r["application_url"] or r["url"] or "").strip()
+                if "linkedin.com" in target.lower():
+                    time.sleep(0.35)
                 text = fetch_job_description_http(target, r["site"] or "", client=http)
                 if len(text) >= 120:
                     over_yoe, yoe_reason = check_experience_exceeds(f"{r['title']}. {text[:4000]}", max_years=max_years)
@@ -715,28 +1125,50 @@ def fetch_missing_jds(db_path: Path | str | None = None, *, limit: int = 40, max
 # Step 5: Rate Fit /10 + Verdict + Reason + Referral Message
 # ---------------------------------------------------------------------------
 
-def _deterministic_fit_rating(title: str, location: str, desc: str) -> JobFitRating:
+def _deterministic_fit_rating(title: str, location: str, desc: str, salary: str = "") -> JobFitRating:
+    from applypilot.candidate_profile import find_disallowed_skills
     matched = extract_matched_skills(f"{title} {desc}")
     core_hits = [s for s in matched if s in ("Go", "Java", "Spring Boot", "Kafka", "Redis", "MySQL", "Distributed Systems", "Microservices")]
-    score = 4 + min(len(core_hits), 5)
-    if any(k in (title or "").lower() for k in ("backend", "sde", "java", "go", "golang")):
-        score = min(10, score + 1)
-    if "bengaluru" in (location or "").lower() or "bangalore" in (location or "").lower():
-        score = min(10, score)
-    score = max(1, min(10, score))
+    missing = find_disallowed_skills(desc)[:5]
+    skills_score = min(40, 12 + len(core_hits) * 6)
+    project_hits = sum(1 for k in ("payment", "lending", "bnpl", "reconcil", "settlement", "ledger", "fintech", "checkout", "concurrency", "rate limit") if k in (f"{title} {desc}").lower())
+    project_fit = min(25, 10 + project_hits * 5)
+    loc_l = (location or "").lower()
+    if "bengaluru" in loc_l or "bangalore" in loc_l or "remote india" in loc_l or "india (remote)" in loc_l:
+        loc_score, tz_score, tz_note = 15, 10, "IST compatible"
+    elif re.search(r"\bindia\b|pune|hyderabad|mumbai|noida|gurgaon|gurugram|chennai", loc_l):
+        loc_score, tz_score, tz_note = 12, 10, "IST (relocation/hybrid check)"
+    elif any(k in (desc or "").lower() for k in ("us hours", "est overlap", "pst overlap", "eastern time", "pacific time")):
+        loc_score, tz_score, tz_note = 10, 4, "US timezone overlap required"
+    else:
+        loc_score, tz_score, tz_note = 10, 7, "Timezone unspecified (remote)"
+    comp_score: int | None = None
+    sal_note = "Not listed"
+    if salary and str(salary).strip():
+        sal_note = str(salary).strip()[:60]
+        comp_score = 7
+    total_pts = skills_score + project_fit + loc_score + tz_score + (comp_score if comp_score is not None else 5)
+    score = max(1, min(10, round(total_pts / 10)))
     verdict: Literal["Good Fit", "Maybe", "Not a Fit"] = (
         "Good Fit" if score >= 7 else ("Maybe" if score >= 5 else "Not a Fit")
     )
     reason = (
         f"Matched skills: {', '.join(matched[:5]) if matched else 'general backend overlap'}. "
-        f"Fallback heuristic score (LLM unavailable or rate-limited)."
+        f"Rubric fallback (LLM unavailable)."
     )
     return JobFitRating(
         fit_score=score,
         verdict=verdict,
         reason=reason,
         matched_skills=matched[:6],
-        missing_skills=[],
+        missing_skills=missing,
+        skills_score=skills_score,
+        project_fit_score=project_fit,
+        location_auth_score=loc_score,
+        compensation_score=comp_score,
+        timezone_score=tz_score,
+        timezone_note=tz_note,
+        salary_note=sal_note,
     )
 
 
@@ -748,12 +1180,15 @@ def rate_unscored_jobs(
     pace_seconds: float = 4.2,
     logger: logging.Logger | None = None,
 ) -> dict[str, int]:
-    resume_text = RESUME_PATH.read_text(encoding="utf-8") if RESUME_PATH.is_file() else ""
+    from applypilot.candidate_profile import build_candidate_grounding_prompt
+    grounding = build_candidate_grounding_prompt(include_concepts=False)
     conn = get_db_conn(db_path)
     try:
+        job_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        salary_expr = "salary" if "salary" in job_cols else "'' AS salary"
         rows = conn.execute(
-            """
-            SELECT rowid, title, site, location, full_description, description
+            f"""
+            SELECT rowid, title, site, location, {salary_expr}, full_description, description
             FROM jobs
             WHERE lower(COALESCE(apply_status, '')) NOT IN ('applied', 'ignored', 'skipped')
               AND length(trim(COALESCE(applied_at, ''))) = 0
@@ -778,6 +1213,7 @@ def rate_unscored_jobs(
             title = (r["title"] or "").strip()
             comp = (r["site"] or "").strip()
             loc = (r["location"] or "").strip()
+            salary = (r["salary"] or "").strip()
             desc = (r["full_description"] or r["description"] or "").strip()
 
             rating: JobFitRating | None = None
@@ -785,16 +1221,18 @@ def rate_unscored_jobs(
                 if idx > 0 and pace_seconds > 0:
                     time.sleep(pace_seconds)
                 prompt = (
-                    "Evaluate this job strictly against the candidate resume for a 2-YOE Backend Engineer (Meesho).\n"
-                    "Score 1-10:\n"
-                    "- 9-10: Strong backend/payments/lending/distributed match (Java/Go/Spring Boot/Kafka/Redis), 0-4 YOE.\n"
-                    "- 7-8: Good Fit — most required skills match, reasonable gaps.\n"
-                    "- 5-6: Maybe — partial match or missing key stack/domain.\n"
-                    "- 1-4: Not a Fit — wrong stack, too senior (>4 YOE), or non-backend.\n"
-                    "verdict MUST be 'Good Fit' (>=7), 'Maybe' (5-6), or 'Not a Fit' (<=4).\n"
-                    "Keep reason to 2 crisp, concrete sentences.\n\n"
-                    f"RESUME:\n{resume_text[:4500]}\n\n"
-                    f"JOB:\nTitle: {title}\nCompany: {comp}\nLocation: {loc}\nDescription:\n{desc[:6000]}"
+                    "Evaluate this job strictly against Deepak's canonical profile and limitations.\n"
+                    "Score the 5 rubric dimensions honestly:\n"
+                    "- skills_score (0-40): overlap with Go/Java/Spring Boot/Kafka/Redis/MySQL (penalize heavily if core stack is in LIMITATIONS).\n"
+                    "- project_fit_score (0-25): relevance to reconciliation, payments, lending, high-throughput APIs, distributed systems.\n"
+                    "- location_auth_score (0-15): 15 for Bengaluru/Remote India, 12 for Pune/Hyd/other India, 10 for worldwide remote, 0 if restricted.\n"
+                    "- compensation_score (0-10 or null): leave null and salary_note='Not listed' if no salary appears in JD/metadata. Compare against 18-30 LPA target if listed.\n"
+                    "- timezone_score (0-10): 10 for IST/India, 7 for async worldwide, 3-5 if US EST/PST synchronous night overlap required.\n"
+                    "- fit_score (1-10) reflecting overall fit (Good Fit >=7, Maybe 5-6, Not a Fit <=4).\n"
+                    "- missing_skills: list genuine gaps from the JD (especially items from LIMITATIONS).\n"
+                    "- Keep reason to 2 crisp, honest sentences.\n\n"
+                    f"CANDIDATE MASTER PROFILE:\n{grounding}\n\n"
+                    f"JOB:\nTitle: {title}\nCompany: {comp}\nLocation: {loc}\nSalary field: {salary or 'Not listed'}\nDescription:\n{desc[:6000]}"
                 )
                 try:
                     rating = call_gemini_structured(client, prompt, JobFitRating, temperature=0.15)
@@ -806,9 +1244,18 @@ def rate_unscored_jobs(
                         logger.warning("[rate] LLM fallback for rowid=%s (%s): %s", r["rowid"], title, exc)
 
             if rating is None:
-                rating = _deterministic_fit_rating(title, loc, desc)
+                rating = _deterministic_fit_rating(title, loc, desc, salary=salary)
 
             ref_msg = build_referral_message(title, comp, rating.matched_skills)
+            rubric_payload = {
+                "skills": rating.skills_score,
+                "project_fit": rating.project_fit_score,
+                "location_auth": rating.location_auth_score,
+                "compensation": rating.compensation_score,
+                "timezone": rating.timezone_score,
+                "timezone_note": rating.timezone_note,
+                "salary_note": rating.salary_note,
+            }
             conn.execute(
                 """
                 UPDATE jobs
@@ -826,13 +1273,23 @@ def rate_unscored_jobs(
             conn.execute(
                 """
                 INSERT INTO job_rating_details (
-                    job_rowid, verdict, matched_skills_json, missing_skills_json, referral_message, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    job_rowid, verdict, matched_skills_json, missing_skills_json,
+                    referral_message, skills_score, project_fit_score, location_auth_score,
+                    compensation_score, timezone_score, timezone_note, salary_note, rubric_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_rowid) DO UPDATE SET
                     verdict = excluded.verdict,
                     matched_skills_json = excluded.matched_skills_json,
                     missing_skills_json = excluded.missing_skills_json,
                     referral_message = excluded.referral_message,
+                    skills_score = excluded.skills_score,
+                    project_fit_score = excluded.project_fit_score,
+                    location_auth_score = excluded.location_auth_score,
+                    compensation_score = excluded.compensation_score,
+                    timezone_score = excluded.timezone_score,
+                    timezone_note = excluded.timezone_note,
+                    salary_note = excluded.salary_note,
+                    rubric_json = excluded.rubric_json,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -841,6 +1298,14 @@ def rate_unscored_jobs(
                     json.dumps(rating.matched_skills),
                     json.dumps(rating.missing_skills),
                     ref_msg,
+                    rating.skills_score,
+                    rating.project_fit_score,
+                    rating.location_auth_score,
+                    rating.compensation_score,
+                    rating.timezone_score,
+                    rating.timezone_note,
+                    rating.salary_note,
+                    json.dumps(rubric_payload),
                     now,
                 ),
             )
@@ -945,6 +1410,14 @@ def run_auto_pipeline(
             filt = apply_strict_filter(db_path, max_years=4)
             steps["filter"] = {"status": "ok", **filt}
             logger.info("[filter] Kept=%d, filtered_out=%d", filt["kept"], filt["filtered_out"])
+
+            dup_res = mark_duplicate_applied_jobs(db_path)
+            steps["dedup"] = {"status": "ok", **dup_res}
+            logger.info("[dedup] Ignored=%d duplicates, company_notes=%d", dup_res["deduped"], dup_res["company_notes"])
+
+            live_res = verify_active_jobs_liveness(db_path, limit=25)
+            steps["verify_live"] = {"status": "ok", **live_res}
+            logger.info("[verify_live] checked=%d live=%d expired=%d", live_res["checked"], live_res["live"], live_res["expired"])
 
             jd_res = fetch_missing_jds(db_path, limit=50, max_years=4)
             steps["fetch_jd"] = {"status": "ok", **jd_res}
@@ -1063,6 +1536,9 @@ def list_pipeline_jobs(
                 j.tailored_resume_path, j.apply_status, j.applied_at,
                 length(trim(COALESCE(j.full_description, j.description, ''))) AS jd_len,
                 d.verdict, d.matched_skills_json, d.missing_skills_json,
+                d.skills_score, d.project_fit_score, d.location_auth_score,
+                d.compensation_score, d.timezone_score, d.timezone_note,
+                d.salary_note, d.liveness_status, d.prior_company_note,
                 d.referral_message, COALESCE(d.referral_status, j.referral_status, 'not_asked') AS ref_status,
                 COALESCE(d.referral_contact, '') AS ref_contact,
                 COALESCE(d.referral_notes, '') AS ref_notes
@@ -1116,7 +1592,9 @@ def list_pipeline_jobs(
                 "location": (r["location"] or "").strip(),
                 "url": target_url,
                 "strategy": (r["strategy"] or "").strip(),
-                "discovered_at": (r["discovered_at"] or r["date_posted"] or "").strip(),
+                "discovered_at": (r["discovered_at"] or "").strip(),
+                "date_posted": (r["date_posted"] or "").strip(),
+                "freshness_label": _format_freshness_label(r["date_posted"], r["discovered_at"]),
                 "num_applicants": r["num_applicants"],
                 "jd_len": int(r["jd_len"] or 0),
                 "has_jd": int(r["jd_len"] or 0) >= 120,
@@ -1125,6 +1603,17 @@ def list_pipeline_jobs(
                 "reason": (r["score_reasoning"] or "").strip(),
                 "matched_skills": matched[:5] if isinstance(matched, list) else [],
                 "missing_skills": missing[:4] if isinstance(missing, list) else [],
+                "rubric": {
+                    "skills": r["skills_score"],
+                    "project_fit": r["project_fit_score"],
+                    "location_auth": r["location_auth_score"],
+                    "compensation": r["compensation_score"],
+                    "timezone": r["timezone_score"],
+                } if r["skills_score"] is not None else None,
+                "timezone_note": (r["timezone_note"] or "").strip(),
+                "salary_note": (r["salary_note"] or "").strip(),
+                "liveness_status": (r["liveness_status"] or "").strip(),
+                "prior_company_note": (r["prior_company_note"] or "").strip(),
                 "has_pdf": pdf_exists,
                 "apply_status": (r["apply_status"] or "not_applied").strip().lower() or "not_applied",
                 "applied_at": (r["applied_at"] or "").strip(),
